@@ -9,6 +9,12 @@ function agnos_init {
   sudo rm -f /data/etc/NetworkManager/system-connections/*.nmmeta
   rm -f /data/scons_cache/config.lock
 
+  local installed="$1"
+  if [[ "$AGNOS_MANIFEST_FILE" == "openpilot/common/hardware/comma/agnos-c3.json" &&
+        "$installed" =~ ^([0-9]+)[.][0-9]+$ ]] && (( 10#${BASH_REMATCH[1]} >= 20 )); then
+    sudo -n /usr/bin/python3 -I "$DIR/openpilot/sunnypilot/hardware/agnos_runtime.py" || exit 1
+  fi
+
   # set success flag for current boot slot
   sudo abctl --set_success
 
@@ -16,14 +22,6 @@ function agnos_init {
   # udev does this, but sometimes we startup faster
   sudo chgrp gpu /dev/adsprpc-smd /dev/ion /dev/kgsl-3d0
   sudo chmod 660 /dev/adsprpc-smd /dev/ion /dev/kgsl-3d0
-
-  local installed="$1"
-  if [[ -n "$AGNOS_C3_RUNTIME" && "$installed" =~ ^([0-9]+)[.][0-9]+$ ]] && (( 10#${BASH_REMATCH[1]} >= 20 )); then
-    sudo -n /usr/bin/python3 -I "$DIR/openpilot/sunnypilot/hardware/agnos_runtime.py" || exit 1
-    if [ "$installed" = "$AGNOS_C3_RUNTIME" ]; then
-      return 0
-    fi
-  fi
 
   # Check if AGNOS update is required
   if [ "$installed" != "$AGNOS_VERSION" ]; then

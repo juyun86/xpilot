@@ -8,9 +8,7 @@ export VECLIB_MAXIMUM_THREADS=1
 
 # CPU rendering no longer needs to preempt model workloads on the GPU.
 
-export AGNOS_VERSION="19.9"
-# Runtime-only exception for an already installed OS. Keep the flash target and manifest paired.
-export AGNOS_C3_RUNTIME=""
+export AGNOS_VERSION="20.8"
 
 export STAGING_ROOT="/data/safe_staging"
 
@@ -28,10 +26,13 @@ esac
 export AGNOS_MANIFEST_FILE="openpilot/common/hardware/comma/agnos.json"
 if [ "$profile_value" = "c3xl" ]; then
   export AGNOS_MANIFEST_FILE="openpilot/common/hardware/comma/agnos-c3xl.json"
-elif [ -r "${SUNNYPILOT_HARDWARE_MODEL_FILE:-/sys/firmware/devicetree/base/model}" ] && \
-     [ "$(tr -d '\000' < "${SUNNYPILOT_HARDWARE_MODEL_FILE:-/sys/firmware/devicetree/base/model}")" = "comma tici" ]; then
-  export AGNOS_MANIFEST_FILE="openpilot/common/hardware/comma/agnos-c3.json"
-  AGNOS_C3_RUNTIME="20.8"
+elif [ -f /AGNOS ] || [ -n "${SUNNYPILOT_HARDWARE_MODEL_FILE:-}" ] || [ -r /sys/firmware/devicetree/base/model ]; then
+  model="$(tr -d '\000' < "${SUNNYPILOT_HARDWARE_MODEL_FILE:-/sys/firmware/devicetree/base/model}")" || exit 1
+  case "$model" in
+    "comma tici") export AGNOS_MANIFEST_FILE="openpilot/common/hardware/comma/agnos-c3.json" ;;
+    "comma tizi"|"comma mici") ;;
+    *) echo "Unsupported AGNOS hardware: $model" >&2; exit 1 ;;
+  esac
 fi
 
 SP_SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
