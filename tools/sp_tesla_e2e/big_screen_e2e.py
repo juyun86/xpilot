@@ -56,6 +56,7 @@ settings actions, store refresh/install, or reboot/reset/uninstall confirmation.
 34. Started in P does not show the offroad screen, a long press does not switch onroad/offroad, or a gear change keeps the switch.
 35. Dragging the edit bar changes layout data, does not move/clamp it, or its moved Park/Drive buttons stop working.
 32. Empty secret lacks Not set, Cancel changes storage, or existing BOOL/range/choices controls change.
+39. Bound framebuffer readback is blank, swaps channels, flips rows or overwrites a later overlay.
 36. Device-scale scissoring clips every HUD preview out of the drive editor.
 38. More than seven active tile caches exhaust software framebuffers or alias each other.
 37. A zh-CHS edit frame draws a codepoint missing from the loaded fallback font.
@@ -101,6 +102,8 @@ def host_check(output):
   if Path('/AGNOS').exists():
     os.environ['RAYLIB_BACKEND'] = 'headless'
   import pyray as rl
+  from unittest.mock import patch
+  from openpilot.system.ui.lib import cpu
   from openpilot.system.ui.lib.application import gui_app, FontWeight, MouseEvent, MousePos
   from openpilot.system.ui.widgets import Widget
   from openpilot.system.ui.widgets.button import Button
@@ -444,7 +447,18 @@ def host_check(output):
       frame()
     ids = [host._entries[tid].texture.texture.id for tid in host._placed]
     check(len(ids) > 7 and len(set(ids)) == len(ids) and all(ids), f'38 invalid tile texture IDs: {ids}')
-    cases.append({'id': 38, 'cached_tiles': len(ids)})
+    # The normal fixture renders into another FBO. Check the real screen
+    # pass too, including cache reuse and the absence of texture fallbacks.
+    cached = [host._entries[tid].pixels for tid in host._placed]
+    host.viewport()
+    rl.begin_drawing()
+    rl.clear_background(rl.BLACK)
+    with patch.object(cpu, 'blit_pixels', wraps=cpu.blit_pixels) as blit, patch.object(rl, 'draw_texture_pro', wraps=rl.draw_texture_pro) as draw:
+      host.render()
+      check(blit.call_count == len(ids) and not draw.called, '38 tile blit fell back')
+    rl.end_drawing()
+    check(all(p is not None and p is host._entries[tid].pixels for p, tid in zip(cached, host._placed, strict=True)), '38 stale tile cache')
+    cases.append({'id': 38, 'cached_tiles': len(ids), 'screen_blits': blit.call_count})
     accent = color()
     check(accent == tiles.THEMES['Crimson'], f'14 park lost chosen theme: {accent}')
     state.started = True
@@ -549,6 +563,22 @@ def host_check(output):
 
     from openpilot.system.ui.lib.polygon import Gradient, draw_polygon
     from openpilot.system.ui.lib.cpu import screen as cpu_screen
+    rl.begin_texture_mode(logical)
+    rl.clear_background(rl.BLACK)
+    for x, y, corner in [(0, 0, rl.RED), (528, 0, rl.GREEN), (0, 232, rl.BLUE), (528, 232, rl.WHITE)]:
+      rl.draw_rectangle(x, y, 8, 8, corner)
+    pixels = cpu.texture_pixels(logical)
+    rl.end_texture_mode()
+    rl.begin_drawing()
+    rl.clear_background(rl.WHITE)
+    check(cpu.blit_pixels(pixels, rl.Rectangle(10, 20, 804, 360)), '39 blit fell back')
+    rl.draw_rectangle(10, 20, 4, 4, rl.YELLOW)
+    output_pixels = cpu_screen()[::-1]
+    for x, y, corner in [(11, 21, rl.YELLOW), (16, 26, rl.RED), (808, 26, rl.GREEN), (16, 374, rl.BLUE), (808, 374, rl.WHITE),
+                        (200, 200, rl.BLACK), (9, 19, rl.WHITE)]:
+      check(output_pixels[y, x].tolist() == list(corner), f'39 wrong RGBA at {x},{y}')
+    cases.append({'id': 39, 'screen_shape': list(output_pixels.shape), 'source': list(pixels.shape), 'scaled': [804, 360]})
+    rl.end_drawing()
     rl.begin_drawing()
     rl.clear_background(rl.BLACK)
     draw_polygon(rl.Rectangle(0, 0, 8, 8), np.array([[0, 0], [8, 0], [8, 8], [0, 8]]), rl.WHITE)
@@ -815,6 +845,15 @@ msgstr "\u663e\u793a"
     painted = (int(xs.min()), int(ys.min()), int(np.ptp(xs)) + 1, int(np.ptp(ys)) + 1) if xs.size else None
     check(alert_rects and painted == tiles.alert_band(host._view) and not overlap(painted, host._view),
           f'active alert outside band: {painted}, {host._view}')
+    host.viewport()
+    rl.begin_drawing()
+    rl.clear_background(rl.BLACK)
+    host.render()
+    composed = cpu.screen()[::-1]
+    ax, ay, aw, ah = tiles.alert_band(host._view)
+    check(composed[ay + ah // 2, ax + aw // 2, :3].tolist() == [237, 17, 67], '39 screen alert missing')
+    check(composed[5, -5, :3].tolist() == list(rl.GREEN[:3]), '39 screen overlay missing')
+    rl.end_drawing()
     host.onroad_panels = None
     state.started = False
     host._edit, host._layout = False, 'park'

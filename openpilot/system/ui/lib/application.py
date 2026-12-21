@@ -39,8 +39,9 @@ SHOW_FPS = os.getenv("SHOW_FPS") == "1"
 SHOW_TOUCHES = os.getenv("SHOW_TOUCHES") == "1"
 STRICT_MODE = os.getenv("STRICT_MODE") == "1"
 SCALE = float(os.getenv("SCALE", "1.0"))
-# Supersample the 536x240 host texture before compositing it into the driving viewport.
-HOST_TEXTURE_SCALE = 4
+# Scale the 536x240 host texture before compositing it into the driving viewport.
+# 1.5x (804x360) balances crispness and CPU software rendering budget on AGNOS 20.8.
+HOST_TEXTURE_SCALE = 1.5
 GRID_SIZE = int(os.getenv("GRID", "0"))
 PROFILE_RENDER = int(os.getenv("PROFILE_RENDER", "0"))
 PROFILE_STATS = int(os.getenv("PROFILE_STATS", "100"))  # Number of functions to show in profile output
@@ -282,7 +283,7 @@ class GuiApplication(GuiApplicationExt):
     with self._startup_profile_context():
       if host is not None:
         self._width, self._height, self._scale = 536, 240, HOST_TEXTURE_SCALE
-        self._scaled_width, self._scaled_height = 536 * HOST_TEXTURE_SCALE, 240 * HOST_TEXTURE_SCALE
+        self._scaled_width, self._scaled_height = int(536 * HOST_TEXTURE_SCALE), int(240 * HOST_TEXTURE_SCALE)
         self._nav_stack_widgets_to_render = 2
         fps = int(os.getenv("FPS", host.fps))  # xpilot: big screen renders at the host rate, set before widgets build their filters
       def _close(sig, frame):
@@ -303,7 +304,7 @@ class GuiApplication(GuiApplicationExt):
         self._render_texture = rl.load_render_texture(self._scaled_width, self._scaled_height)
         if not rl.is_render_texture_valid(self._render_texture):
           raise RuntimeError("Cannot allocate driving viewport")
-        rl.set_texture_filter(self._render_texture.texture, rl.TextureFilter.TEXTURE_FILTER_BILINEAR)
+        rl.set_texture_filter(self._render_texture.texture, rl.TextureFilter.TEXTURE_FILTER_POINT)
 
       if RECORD:
         output_fps = fps * RECORD_SPEED
@@ -637,6 +638,7 @@ class GuiApplication(GuiApplicationExt):
 
         if self._render_texture:
           dst_rect = self._host.viewport()
+          pixels = None
           if dst_rect is not None or self._frame == 0:
             rl.begin_texture_mode(self._render_texture)
             rl.clear_background(rl.BLACK)
@@ -647,6 +649,8 @@ class GuiApplication(GuiApplicationExt):
               widget.render(rl.Rectangle(0, 0, self.width, self.height))
             if self._scale != 1.0:
               rl.rl_pop_matrix()
+            if dst_rect is not None:
+              pixels = cpu.texture_pixels(self._render_texture)
             rl.end_texture_mode()
 
           frame_time = rl.get_frame_time()
@@ -658,7 +662,8 @@ class GuiApplication(GuiApplicationExt):
           src_rect = rl.Rectangle(0, 0, float(self._scaled_width), -float(self._scaled_height))
           texture = self._render_texture.texture
           if texture and dst_rect is not None:  # host may return no viewport: tesla/ui/screen.py draws offroad pages natively
-            rl.draw_texture_pro(texture, src_rect, dst_rect, rl.Vector2(0, 0), 0.0, rl.WHITE)
+            if not cpu.blit_pixels(pixels, dst_rect):
+              rl.draw_texture_pro(texture, src_rect, dst_rect, rl.Vector2(0, 0), 0.0, rl.WHITE)
           self._host.render()
         else:
           rl.begin_drawing()

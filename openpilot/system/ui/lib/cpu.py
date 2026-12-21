@@ -3,6 +3,7 @@
 The wheel exports rcpu from the CFFI extension but only wraps it in its
 separate nanobind module. Loading that module would create a second renderer.
 """
+import functools
 import cffi
 import numpy as np
 import raylib
@@ -10,6 +11,13 @@ import raylib
 
 _ffi = cffi.FFI()
 _ffi.cdef("""
+  int rlGetVersion(void);
+  int GetScreenWidth(void);
+  int GetScreenHeight(void);
+  unsigned int rlGetActiveFramebuffer(void);
+  void rlDrawRenderBatchActive(void);
+  unsigned char *rlReadScreenPixels(int width, int height);
+  void MemFree(void *ptr);
   int cr_target_raylib(void);
   int cr_raylib_screen(uint8_t **pixels, int *width, int *height);
   void cr_polygon(const float *xy, int count, const uint32_t *colors, int color_count, float tx, float ty, float t0);
@@ -33,6 +41,58 @@ def screen() -> np.ndarray:
   if status < 0:
     raise OSError(-status, "Cannot access raylib screen")
   return np.frombuffer(_ffi.buffer(pixels[0], w[0] * h[0] * 4), np.uint8).reshape(h[0], w[0], 4)
+
+
+@functools.lru_cache(maxsize=16)
+def _scale_indices(src: int, dst: int) -> np.ndarray:
+  # Point sample at destination pixel centers.
+  return ((2 * np.arange(dst, dtype=np.intp) + 1) * src) // (2 * dst)
+
+
+def texture_pixels(target) -> np.ndarray | None:
+  """Snapshot an opaque render target while it is bound. Returns top-down packed RGBA."""
+  # rlsw's glGetTexImage is a no-op. rlReadScreenPixels reads the current
+  # color buffer, normalizes BGRA and returns opaque rows in display order.
+  texture = target.texture
+  w, h = texture.width, texture.height
+  if not target.id or not texture.id or w <= 0 or h <= 0 or _lib.rlGetVersion() != 0:  # RL_OPENGL_SOFTWARE
+    return None
+  if _lib.rlGetActiveFramebuffer() != target.id:
+    return None
+  _lib.rlDrawRenderBatchActive()
+  ptr = _lib.rlReadScreenPixels(w, h)
+  if not ptr:
+    return None
+  # The ndarray keeps the CFFI buffer (and its allocation) alive until released.
+  owner = _ffi.gc(ptr, _lib.MemFree)
+  return np.frombuffer(_ffi.buffer(owner, w * h * 4), dtype=np.uint32).reshape(h, w)
+
+
+def blit_pixels(pixels: np.ndarray | None, dest) -> bool:
+  """Copy opaque top-down pixels only onto the untransformed main screen."""
+  if pixels is None or pixels.ndim != 2 or pixels.dtype != np.uint32 or not pixels.size:
+    return False
+  coords = dest.x, dest.y, dest.width, dest.height
+  if not all(float(v).is_integer() for v in coords) or _lib.rlGetActiveFramebuffer():
+    return False
+  x, y, w, h = map(int, coords)
+  sw, sh = _lib.GetScreenWidth(), _lib.GetScreenHeight()
+  if x < 0 or y < 0 or w <= 0 or h <= 0 or x + w > sw or y + h > sh:
+    return False
+  try:
+    # cr_raylib_screen flushes earlier draws. The comma backend rotates
+    # only on presentation, so the drawing surface is still landscape.
+    raw = screen()
+  except OSError:
+    return False
+  if raw.shape != (sh, sw, 4) or raw.dtype != np.uint8 or not raw.flags.c_contiguous or not raw.flags.writeable:
+    return False
+  dst = raw.view(np.uint32)[::-1, :, 0][y:y + h, x:x + w]
+  ph, pw = pixels.shape
+  if pw != w:
+    pixels = np.take(pixels, _scale_indices(pw, w), axis=1, mode="clip")
+  dst[:] = pixels if ph == h else pixels[_scale_indices(ph, h)]
+  return True
 
 
 def polygon(points: np.ndarray, colors: np.ndarray, tx=0., ty=0., t0=0.):

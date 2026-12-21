@@ -3,8 +3,8 @@ import os
 import time
 
 from openpilot.cereal import messaging
-from openpilot.common.hardware import COMMA_HARDWARE
-from openpilot.common.realtime import Priority, config_realtime_process, set_core_affinity
+from openpilot.common.hardware import COMMA_HARDWARE, HARDWARE
+from openpilot.common.realtime import Priority, config_realtime_process, drop_realtime, set_core_affinity
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.selfdrive.ui.mici.layouts.main import MiciMainLayout
 from openpilot.selfdrive.ui.ui_state import ui_state
@@ -13,9 +13,17 @@ from openpilot.tesla.ui.screen import BigScreenHost, is_big_screen
 
 
 def main():
-  cores = {5, }
-  # above plannerd and radard
-  config_realtime_process(0, Priority.CTRL_HIGH)
+  if COMMA_HARDWARE and HARDWARE.get_device_type() == "tici":
+    # Keep software composition off the real-time planner/radar core.
+    cores = {6}
+    drop_realtime()
+    try:
+      set_core_affinity(list(cores))
+    except OSError:
+      pass  # power save may offline core 6; retry when rendering
+  else:
+    cores = {5}
+    config_realtime_process(0, Priority.CTRL_HIGH)
 
   gui_app.init_window("UI", host=BigScreenHost if is_big_screen() else None)
   MiciMainLayout()

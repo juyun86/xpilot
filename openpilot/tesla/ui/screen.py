@@ -22,6 +22,7 @@ from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.sunnypilot.hardware.profile import HardwareProfile, get_hardware_profile
+from openpilot.system.ui.lib import cpu
 from openpilot.system.ui.lib.application import MousePos, gui_app, FontWeight
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.lib.text_measure import measure_text_cached
@@ -70,7 +71,7 @@ def _zones(view) -> dict:
 class _Entry:
   def __init__(self, plugin: str | None, tile: Tile):
     self.plugin, self.tile, self.spec = plugin, tile, tile.SPEC
-    self.poll, self.texture, self.state, self.failures = tiles.Poll(tile.SPEC.hz), None, None, 0
+    self.poll, self.texture, self.pixels, self.state, self.failures = tiles.Poll(tile.SPEC.hz), None, None, None, 0
 
 
 class AddTilesPage(ListPage):
@@ -410,6 +411,7 @@ class BigScreenHost:
       rl.rl_unload_framebuffer(self._tile_fbo)
       self._tile_fbo = 0
     for entry in self._entries.values():
+      entry.pixels = None
       if entry.texture is not None:
         rl.unload_texture(entry.texture.texture)
         entry.texture = None
@@ -420,6 +422,7 @@ class BigScreenHost:
     w, h = px or (w * tiles.PITCH - tiles.GAP, h * tiles.PITCH - tiles.GAP)
     try:
       if e.texture is None or e.texture.texture.width != w or e.texture.texture.height != h:
+        e.pixels = None
         if e.texture is not None:
           rl.unload_texture(e.texture.texture)
           e.texture = None
@@ -444,11 +447,13 @@ class BigScreenHost:
         rl.rl_framebuffer_attach(self._tile_fbo, e.texture.texture.id, RL_ATTACHMENT_COLOR_CHANNEL0, RL_ATTACHMENT_TEXTURE2D, 0)
         if not rl.rl_framebuffer_complete(self._tile_fbo):
           raise RuntimeError("Cannot attach tile texture")
+        e.pixels = None
         rl.begin_texture_mode(e.texture)
-        rl.clear_background(rl.BLANK)
+        rl.clear_background(rl.BLACK)
         try:
           with scaled(1):
             e.tile.draw(rl.Rectangle(0, 0, w, h), size, e.state)
+          e.pixels = cpu.texture_pixels(e.texture)
         finally:
           rl.end_texture_mode()
       e.failures = 0
@@ -477,6 +482,8 @@ class BigScreenHost:
 
   @staticmethod
   def _blit(e: _Entry, dest: rl.Rectangle) -> None:
+    if cpu.blit_pixels(e.pixels, dest):
+      return
     t = e.texture.texture
     rl.draw_texture_pro(t, rl.Rectangle(0, 0, t.width, -t.height), dest, rl.Vector2(0, 0), 0.0, rl.WHITE)
 
