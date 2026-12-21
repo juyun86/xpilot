@@ -36,13 +36,14 @@ def _status(bundle) -> tuple[str, str, str, str, bool]:
     elif bundle and bundle.status == DS.downloaded:
       info_header, info = tr_noop("downloaded"), tr_noop("downloaded")
     return tr_noop("active model"), active, info_header, info, False
-  progress, verifying, canceling, speed = 0.0, False, False, 0.0
+  progress, verifying, canceling, resuming, speed = 0.0, False, False, False, 0.0
   for model in bundle.models:
     p = model.artifact.downloadProgress
     if p.status in (DS.downloading, DS.verifying):
       progress += p.progress
       verifying = verifying or p.status == DS.verifying
       canceling = canceling or p.canceling
+      resuming = resuming or p.resuming
       speed = max(speed, p.speed)  # one file downloads at a time
     elif p.status in (DS.downloaded, DS.cached):
       progress += 100.0
@@ -52,7 +53,8 @@ def _status(bundle) -> tuple[str, str, str, str, bool]:
   info = f"{progress / max(len(bundle.models), 1):.2f}%"
   if not verifying and not canceling:
     info += f"  |  {speed / 1024 ** 2:.1f} MB/s" if speed > 0 else "  |  --.- MB/s"
-  status = tr_noop("canceling...") if canceling else tr_noop("verifying") if verifying else tr_noop("downloading")
+  status = tr_noop("resuming...") if resuming else tr_noop("downloading")
+  status = tr_noop("canceling...") if canceling else tr_noop("verifying") if verifying else status
   return status, name, tr_noop("progress"), info, verifying
 
 
