@@ -124,6 +124,7 @@ def health_replay(messages, rows):
   driver = SelfdriveD.__new__(SelfdriveD)
   driver.__dict__.update(params=Params(), CP=car.CarParams.new_message(brand='tesla', pcmCruise=True),
                          events=Events(), events_sp=EventsSP(), plugin_alerts=[], initialized=True,
+                         chestnut_loading=False, chestnut_active=None,
                          enabled=True, big_model_loading=False, big_model_active=False, big_model_failed=False,
                          big_model_ready_t=-10, startup_event=None, dm_enabled=False, CS_prev=car.CarState.new_message(),
                          car_events=types.SimpleNamespace(update=lambda *a: Events()),
@@ -140,7 +141,8 @@ def health_replay(messages, rows):
   # Only model channels are replayed; all other services are fixed healthy inputs.
   others = ['controlsState', 'deviceState', 'managerState', 'extrinsicsCalibration', 'longitudinalPlanSP',
             'carControl', 'peripheralState', 'driverAssistance', 'deviceMotion', 'longitudinalPlan',
-            'lateralManeuverPlan', 'alertDebug', 'userBookmark', 'vehicleParameters', 'carControlSP'] + driver.camera_packets + driver.sensor_packets + ['gpsLocation']
+            'lateralManeuverPlan', 'alertDebug', 'userBookmark', 'vehicleParameters', 'carControlSP']
+  others += driver.camera_packets + driver.sensor_packets + ['gpsLocation']
   for service in others:
     sm.data[service] = getattr(messaging.new_message(service), service)
     sm.seen[service] = False

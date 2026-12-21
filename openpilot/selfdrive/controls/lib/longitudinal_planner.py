@@ -41,7 +41,9 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.owner_sp_prev = None
     self.fcw = False
     self.dt = dt
-    self.accel_boost = AccelBoost()
+    # plannerd may wrap accel_boost. Reset only our own filters, even while a plugin is active.
+    self.sp_accel_boost = AccelBoost(dt)
+    self.accel_boost = self.sp_accel_boost
 
     self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
     self.a_cruise = init_a
@@ -77,6 +79,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self.v_desired_filter.x = v_ego
       self.output_a_target = np.clip(sm['carState'].aEgo, ACCEL_MIN, ACCEL_MAX)
       self.a_cruise = self.output_a_target
+      self.sp_accel_boost.reset()
 
     if takeover:
       self.mpc.reset()
@@ -143,7 +146,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
 
     longitudinalPlan = plan_send.longitudinalPlan
     longitudinalPlan.modelMonoTime = sm.logMonoTime['modelV2']
-    longitudinalPlan.processingDelay = (plan_send.logMonoTime / 1e9) - sm.logMonoTime['modelV2']
+    longitudinalPlan.processingDelay = (plan_send.logMonoTime - sm.logMonoTime['modelV2']) / 1e9
     longitudinalPlan.solverExecutionTime = self.mpc.solve_time
 
     longitudinalPlan.speeds = self.v_desired_trajectory.tolist()
