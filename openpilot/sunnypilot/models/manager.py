@@ -21,6 +21,7 @@ from openpilot.common.hardware.hw import Paths
 
 from openpilot.cereal import messaging, custom
 from openpilot.sunnypilot.models.fetcher import ModelFetcher
+from openpilot.sunnypilot.models.mirrors import candidate_download_urls, get_via_doh, is_html_hijack, mark_preferred
 from openpilot.sunnypilot.models.helpers import (ACTIVE_BUNDLE_KEYS, get_active_bundle, get_selected_bundle,
                                                   resolve_bundle_by_ref, validate_active_bundles, verify_file)
 
@@ -125,8 +126,22 @@ def _content_range_total(response: requests.Response) -> int | None:
   return int(match.group(1)) if match else None
 
 
+def _stream_get(url: str, headers: dict, timeout=DOWNLOAD_TIMEOUT) -> requests.Response:
+  try:
+    response = requests.get(url, headers=headers, stream=True, timeout=timeout)
+  except requests.RequestException:
+    doh_resp = get_via_doh(url, headers=headers, stream=True, timeout=timeout)
+    if doh_resp is None:
+      raise
+    response = doh_resp
+  if is_html_hijack(response):
+    response.close()
+    raise requests.exceptions.ConnectionError(f"HTML hijack response from {url}")
+  return response
+
+
 def _probe_size(url: str) -> tuple[int, bool]:
-  with requests.get(url, headers={**NO_COMPRESSION, "Range": "bytes=0-0"}, stream=True, timeout=DOWNLOAD_TIMEOUT) as response:
+  with _stream_get(url, {**NO_COMPRESSION, "Range": "bytes=0-0"}, timeout=DOWNLOAD_TIMEOUT) as response:
     response.raise_for_status()
     total = _content_range_total(response)
     if total is not None:
@@ -141,7 +156,7 @@ def _fetch_piece(url: str, path: str, index: int, start: int, end: int | None, p
   for attempt in range(PIECE_ATTEMPTS):
     written = 0
     try:
-      with requests.get(url, headers=headers, stream=True, timeout=DOWNLOAD_TIMEOUT) as response:
+      with _stream_get(url, headers, timeout=DOWNLOAD_TIMEOUT) as response:
         response.raise_for_status()
         if end is not None and response.status_code != 206:
           raise ValueError(f"server ignored byte range for {label}")
@@ -302,22 +317,36 @@ class ModelManagerSP:
     del self._download_start_times[artifact.fileName]
 
   async def _download_with_retries(self, url: str, path: str, artifact) -> None:
-    for attempt in range(DOWNLOAD_ATTEMPTS):
-      try:
-        await self._download_file(url, path, artifact)
-        return
-      except Exception as e:
-        if not _is_transient(e) or attempt == DOWNLOAD_ATTEMPTS - 1:
+    candidates = candidate_download_urls(url)
+    last_err: Exception | None = None
+    for idx, candidate_url in candidates:
+      for attempt in range(DOWNLOAD_ATTEMPTS):
+        try:
+          await self._download_file(candidate_url, path, artifact)
+          if len(candidates) > 1:
+            mark_preferred("hf", idx)
+          return
+        except DownloadCancelled:
           raise
-        delay = RETRY_BACKOFF * 2 ** attempt
-        cloudlog.warning(f"Retrying {artifact.fileName} in {delay:g}s after {type(e).__name__}: {e}")
-        progress = artifact.downloadProgress
-        self._set_progress(artifact, progress.status, progress.progress, progress.eta, 0.0)  # stalled: no speed
-        deadline = time.monotonic() + delay
-        while (remaining := deadline - time.monotonic()) > 0:
-          if self._download_interrupted():
-            raise DownloadCancelled("Download cancelled") from e
-          await asyncio.sleep(min(RETRY_POLL, remaining))
+        except Exception as e:
+          last_err = e
+          if not _is_transient(e):
+            cloudlog.warning(f"Non-transient error downloading {artifact.fileName} from {candidate_url}: {e}")
+            break
+          if attempt == DOWNLOAD_ATTEMPTS - 1:
+            cloudlog.warning(f"Exhausted retries for {artifact.fileName} on {candidate_url}: {e}")
+            break
+          delay = RETRY_BACKOFF * 2 ** attempt
+          cloudlog.warning(f"Retrying {artifact.fileName} in {delay:g}s after {type(e).__name__}: {e}")
+          progress = artifact.downloadProgress
+          self._set_progress(artifact, progress.status, progress.progress, progress.eta, 0.0)  # stalled: no speed
+          deadline = time.monotonic() + delay
+          while (remaining := deadline - time.monotonic()) > 0:
+            if self._download_interrupted():
+              raise DownloadCancelled("Download cancelled") from e
+            await asyncio.sleep(min(RETRY_POLL, remaining))
+    if last_err is not None:
+      raise last_err
 
   async def _process_artifact(self, artifact, destination_path: str) -> None:
     if not artifact.downloadUri.uri:
