@@ -132,6 +132,8 @@ struct OnroadEvent @0xc4fa6047f024e718 {
     excessiveActuation @96;
     bigModelLoading @100;
     bigModelFailed @102;
+    eventReserved105 @105;  # openpilot 1.0 startupCruiseCanceled
+    sleepWarning @106;
 
     lowBatteryDEPRECATED @40;
     soundsUnavailableDEPRECATED @47;
@@ -2217,6 +2219,8 @@ struct DriverMonitoringState {
 
   visionPolicyState @9 :VisionPolicyState;
   wheeltouchPolicyState @10 :WheeltouchPolicyState;
+  lockoutUntilRestart @16 :Bool;
+  sleepAlert1Count @17 :Int8;
 
   enum AlertLevel {
     # ordinal must match the name to prevent bugs
@@ -2242,6 +2246,13 @@ struct DriverMonitoringState {
     pose @5 :Pose;
     wheeltouchFallbackPercent @6 :Int8;
     uncertainOffroadAlertPercent @7 :Int8;
+    alwaysOnSleep @8 :AlwaysOnSleep;
+
+    struct AlwaysOnSleep {
+      warning @0 :Bool;
+      validCount @1 :UInt32;
+      cooldownCount @2 :UInt32;
+    }
 
     struct DistractedTypes {
       pose @0: Bool;

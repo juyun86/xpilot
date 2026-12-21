@@ -31,10 +31,11 @@ SOFT_BOUND = SOFT_DISABLE_TIME + 1.0  # s
 MISMATCH_FRAMES = 200  # same as SP's MADS lateral mismatch
 IGNORED_SAFETY_MODES = (car.CarParams.SafetyModel.silent, car.CarParams.SafetyModel.noOutput)
 
+DM_FLOOR = {EN.tooDistracted, EN.driverDistracted1, EN.driverDistracted2, EN.driverDistracted3,
+            EN.driverUnresponsive1, EN.driverUnresponsive2, EN.driverUnresponsive3, EN.sleepWarning}
 FLOOR = {EN.pedalPressed, EN.buttonCancel, EN.pcmDisable, EN.fcw, EN.stockAeb, EN.stockFcw, EN.controlsMismatch,
          EN.relayMalfunction, EN.canError, EN.canBusMissing, EN.selfdrivedLagging, EN.commIssue, EN.commIssueAvgFreq,
-         EN.processNotRunning, EN.selfdriveInitializing, EN.tooDistracted, EN.driverDistracted1, EN.driverDistracted2,
-         EN.driverDistracted3, EN.driverUnresponsive1, EN.driverUnresponsive2, EN.driverUnresponsive3}
+         EN.processNotRunning, EN.selfdriveInitializing} | DM_FLOOR
 FLOOR_SP = {ENSP.controlsMismatchLateral, ENSP.lkasDisable, ENSP.xpilotPluginFault}
 MADS_EXEMPT = {EN.pcmDisable, EN.buttonCancel, EN.pedalPressed}  # MADS keeps steering through these (mads.py)
 ENABLE_EVENTS = {EN.pcmEnable, EN.buttonEnable}
@@ -58,9 +59,16 @@ class _Host:
     self.filters = [c for c in filters if c.NAME not in faults]
     self.sp_enable = False  # SP's update_events produced a driver ENABLE event this frame
     self.lkas_press = False
+    self.dm_floor = []
     self.enabled_prev = False
     self.soft_t = None
     self.mismatch = 0
+
+  def restore_dm(self) -> None:
+    # Engagement hooks can reach mutable events. Preserve DM without undoing SP's MADS event edits.
+    for e in self.dm_floor:
+      if not self.s.events.has(e):
+        self.s.events.add(e)
 
   def fault(self, name, where, exc) -> None:
     record_fault(name, where, exc)
@@ -81,6 +89,7 @@ def _fallback(host, orig, plugin):
     ev, ev_sp = s.events, s.events_sp
     floor = [e for e in ev.names if e in FLOOR]
     floor_sp = [e for e in ev_sp.names if e in FLOOR_SP]
+    host.dm_floor = [e for e in floor if e in DM_FLOOR]
     host.sp_enable = any(e in ENABLE_EVENTS for e in ev.names)
     host.lkas_press = any(be.type == LKAS and be.pressed for be in CS.buttonEvents)
     for cls in list(host.filters) if not host.latched else []:
@@ -143,6 +152,7 @@ class _GuardedStateMachine:
           raise ValueError(f"enabled={enabled} active={active} disagree with state {inner.state}")
       except Exception as e:
         h.fault(self._name, "selfdrived.engagement.update", e)
+    h.restore_dm()
     names = events.names
     types = [t for t in (inner.current_alert_types if isinstance(inner.current_alert_types, list) else []) if isinstance(t, str)]
     forced = None
@@ -207,6 +217,7 @@ class _GuardedMads:
       except Exception as e:
         h.fault(self._name, "selfdrived.engagement.mads", e)
         enabled = active = False
+    h.restore_dm()
     prev = self._enabled
     names, names_sp = s.events.names, s.events_sp.names
     lateral_off = any(not ps.controlsAllowedLateral for ps in s.sm["pandaStates"] if ps.safetyModel not in IGNORED_SAFETY_MODES)
