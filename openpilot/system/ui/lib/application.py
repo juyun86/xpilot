@@ -605,6 +605,9 @@ class GuiApplication(GuiApplicationExt):
     return self._last_mouse_event
 
   def render(self):
+    # Pair raylib's last frame interval with the same frame's elapsed work,
+    # including the caller's state update and host composition, before frame pacing.
+    cpu_time = 0.0
     try:
       if self._profile_render_frames > 0:
         import cProfile
@@ -654,7 +657,6 @@ class GuiApplication(GuiApplicationExt):
             rl.end_texture_mode()
 
           frame_time = rl.get_frame_time()
-          cpu_time = time.monotonic() - frame_start
           yield True, frame_time, cpu_time
 
           rl.begin_drawing()
@@ -674,7 +676,6 @@ class GuiApplication(GuiApplicationExt):
           for widget in self._nav_stack[-self._nav_stack_widgets_to_render:]:
             widget.render(rl.Rectangle(0, 0, self.width, self.height))
           frame_time = rl.get_frame_time()
-          cpu_time = time.monotonic() - frame_start
           yield True, frame_time, cpu_time
           if self._scale != 1.0:
             rl.rl_pop_matrix()
@@ -697,6 +698,7 @@ class GuiApplication(GuiApplicationExt):
         if self._grid_size > 0:
           self._draw_grid()
 
+        cpu_time = time.monotonic() - frame_start
         rl.end_drawing()
 
         self._monitor_fps()

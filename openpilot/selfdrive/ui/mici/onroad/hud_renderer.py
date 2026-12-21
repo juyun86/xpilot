@@ -245,13 +245,14 @@ class HudRenderer(Widget):
       wheel_txt.height + turn_intent_margin * 2,
     ))
 
-    src_rect = rl.Rectangle(0, 0, wheel_txt.width, wheel_txt.height)
-    dest_rect = rl.Rectangle(pos_x, pos_y, wheel_txt.width, wheel_txt.height)
-    origin = (wheel_txt.width / 2, wheel_txt.height / 2)
+    if int(self._wheel_alpha_filter.x):
+      src_rect = rl.Rectangle(0, 0, wheel_txt.width, wheel_txt.height)
+      dest_rect = rl.Rectangle(pos_x, pos_y, wheel_txt.width, wheel_txt.height)
+      origin = (wheel_txt.width / 2, wheel_txt.height / 2)
 
-    # color and draw
-    color = rl.Color(255, 255, 255, int(self._wheel_alpha_filter.x))
-    rl.draw_texture_pro(wheel_txt, src_rect, dest_rect, origin, rotation, color)
+      # color and draw
+      color = rl.Color(255, 255, 255, int(self._wheel_alpha_filter.x))
+      rl.draw_texture_pro(wheel_txt, src_rect, dest_rect, origin, rotation, color)
 
     if self._show_wheel_critical:
       # Draw exclamation point icon

@@ -1,6 +1,7 @@
 """UI side of plugins: finds Tile, HudOverlay, ScreenOverlay and RoadOverlay classes in openpilot/tesla/ui/slots/ and in each plugin's ui.py,
 and hides a plugin's widgets while the plugin is switched off (Plugins page). A module that fails to import is
 logged and skipped, so a broken plugin UI never takes the UI down."""
+import functools
 import importlib
 import inspect
 import pkgutil
@@ -21,6 +22,9 @@ MAX_FAILURES = 3  # a widget that raises this many times in a row is not drawn a
 
 def draw_in(default, target, draw) -> None:
   """Draw default-space content uniformly transformed into target."""
+  if default.x == target.x and default.y == target.y and default.width == target.width and default.height == target.height:
+    draw()
+    return
   rl.rl_push_matrix()
   try:
     rl.rl_translatef(target.x, target.y, 0.0)
@@ -76,7 +80,8 @@ def _classes(module_name: str, base) -> list:
     cloudlog.exception(f"ui module {module_name} failed to load")
     return []
   return [cls for _, cls in inspect.getmembers(mod, inspect.isclass)
-          if issubclass(cls, base) and cls is not base and cls.__module__ == mod.__name__ and (base in (HudOverlay, ScreenOverlay, RoadOverlay) or hasattr(cls, "SPEC"))]
+          if issubclass(cls, base) and cls is not base and cls.__module__ == mod.__name__
+          and (base in (HudOverlay, ScreenOverlay, RoadOverlay) or hasattr(cls, "SPEC"))]
 
 
 def load(base) -> list[tuple[str | None, object]]:
@@ -128,6 +133,8 @@ class Overlays:
 
   def render_hud(self, rect) -> None:
     """Apply the persisted HUD rect before Widget.render; hidden overlays never render."""
+    if not self._entries:
+      return
     now = time.monotonic()
     if self._hud_v != tiles.layout_version or now - self._hud_t >= HUD_REFRESH_S:  # no Params read every frame
       self._hud, self._hud_t, self._hud_v = tiles.hud_layout(self._layout_params.get(tiles.LAYOUT_PARAM)), now, tiles.layout_version
@@ -149,6 +156,8 @@ class Overlays:
       rl.end_scissor_mode()
 
   def each(self, fn) -> None:
+    if not self._entries:
+      return
     for entry in self._entries:
       name, widget, failures = entry
       if failures >= MAX_FAILURES or not self._enabled.shows(name):
@@ -161,6 +170,11 @@ class Overlays:
         cloudlog.exception(f"overlay {type(widget).__name__} failed")
 
 
+@functools.lru_cache(maxsize=4)
+def _builtin_boxes(view):
+  return tiles.builtin_hud_boxes(view)
+
+
 def draw_builtin(name, rect, draw) -> None:
   """Transform original SP drawing into its saved box; keep safety indications visible in hand-edited files."""
   host = gui_app.host
@@ -171,7 +185,7 @@ def draw_builtin(name, rect, draw) -> None:
   entry = host._hud.get(key)
   if not tiles.hud_visible(host._hud, key):
     return
-  default = rl.Rectangle(*tiles.builtin_hud_boxes((rect.x, rect.y, rect.width, rect.height))[key])
+  default = rl.Rectangle(*_builtin_boxes((rect.x, rect.y, rect.width, rect.height))[key])
   target = rl.Rectangle(*tiles.hud_rect(entry, (default.x, default.y, default.width, default.height),
                                         (rect.x, rect.y, rect.width, rect.height)))
   draw_in(default, target, lambda: draw(rect))

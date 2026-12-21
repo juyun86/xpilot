@@ -207,6 +207,8 @@ def host_check(output):
                 carOutput=types.SimpleNamespace(actuatorsOutput=types.SimpleNamespace(torque=.4)), onroadEvents=[])
 
   from openpilot.selfdrive.ui.sunnypilot.mici.onroad.hud_renderer import HudRendererSP
+  from tools.sp_tesla_e2e.ui_render_cases import check_onroad
+  check_onroad(state, SM, HudRendererSP)
   renderer = HudRendererSP()
   builtin_draws, draw_targets = {}, []
   for name, obj, method in (('torque_bar', renderer._torque_bar, 'render'), ('set_speed', renderer, '_draw_set_speed'),

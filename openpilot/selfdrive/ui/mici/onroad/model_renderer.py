@@ -60,6 +60,7 @@ class ModelRenderer(Widget, ModelRendererSP):
     self._lane_line_probs = np.zeros(4, dtype=np.float32)
     self._road_edge_stds = np.zeros(2, dtype=np.float32)
     self._lead_vehicles = [LeadVehicle(), LeadVehicle()]
+    self._leads_active = False
     self._path_offset_z = HEIGHT_INIT[0]
 
     # Initialize ModelPoints objects
@@ -131,7 +132,11 @@ class ModelRenderer(Widget, ModelRendererSP):
     # Update model data when needed
     model_updated = sm.updated['modelV2']
     drawn = ui_state.status != UIStatus.DISENGAGED
-    if model_updated or sm.updated['radarState'] or self._transform_dirty or (drawn and self._lines_stale):
+    geometry_changed = model_updated or self._transform_dirty or sm.updated['extrinsicsCalibration']
+    if not drawn:
+      self._lines_stale = True
+    update_lines = drawn and (geometry_changed or self._lines_stale)
+    if geometry_changed or update_lines or sm.updated['radarState'] or render_lead_indicator != self._leads_active:
       if model_updated:
         self._update_raw_points(model)
 
@@ -139,7 +144,7 @@ class ModelRenderer(Widget, ModelRendererSP):
       if path_x_array.size == 0:
         return
 
-      self._update_model(lead_one, path_x_array)
+      self._update_model(lead_one, path_x_array, update_lines, geometry_changed)
       self._transform_dirty = False
 
     # Draw elements (hide when disengaged)
@@ -152,8 +157,9 @@ class ModelRenderer(Widget, ModelRendererSP):
     if render_lead_indicator:
       self._update_leads(sm)
       self._draw_lead_indicator()
-    else:
+    elif self._leads_active:
       self._lead_vehicles = [LeadVehicle(), LeadVehicle()]
+    self._leads_active = render_lead_indicator
 
   def _update_raw_points(self, model):
     """Update raw 3D points from model data"""
@@ -209,14 +215,14 @@ class ModelRenderer(Widget, ModelRendererSP):
     bar[[1, 2]] = far + (near - far) * np.clip(length, 3.0, LEAD_BAR_LENGTH) / length
     return bar.astype(np.float32)
 
-  def _update_model(self, lead, path_x_array):
+  def _update_model(self, lead, path_x_array, update_lines, geometry_changed):
     """Update model visualization data based on model message"""
     max_distance = np.clip(path_x_array[-1], MIN_DRAW_DISTANCE, MAX_DRAW_DISTANCE)
-    max_idx = self._lane_max_idx = self._get_path_length_idx(self._lane_lines[0].raw_points[:, 0], max_distance)
+    if geometry_changed:
+      self._lane_max_idx = self._get_path_length_idx(self._lane_lines[0].raw_points[:, 0], max_distance)
 
-    # Lane lines and road edges are only drawn when engaged
-    self._lines_stale = ui_state.status == UIStatus.DISENGAGED
-    if not self._lines_stale:
+    if update_lines:
+      max_idx = self._lane_max_idx
       line_width_factor = 0.12
       for i, lane_line in enumerate(self._lane_lines):
         if i in (1, 2):
@@ -227,7 +233,9 @@ class ModelRenderer(Widget, ModelRendererSP):
 
       for road_edge in self._road_edges:
         road_edge.projected_points = self._map_line_to_polygon(road_edge.raw_points, line_width_factor, 0.0, max_idx)
-    self.blendful.update(self, max_idx)
+      self._lines_stale = False
+    if geometry_changed or update_lines or ui_state.sm.updated['modelDataV2SP']:
+      self.blendful.update(self, self._lane_max_idx)
 
     # Update path using raw points
     if lead and lead.present:
@@ -248,6 +256,8 @@ class ModelRenderer(Widget, ModelRendererSP):
     path_pts = self._path.projected_points + np.array([self._rect.x, self._rect.y], dtype=np.float32)
     max_len = min(len(path_pts) // 2, len(self._acceleration_x))
 
+    # Preserve float32 hue and double precision lightness for byte-identical HLS conversion.
+    hue_min, hue_max, light = np.float32(0), np.float32(120), np.float64(0.95)
     segment_colors = []
     gradient_stops = []
 
@@ -263,11 +273,12 @@ class ModelRenderer(Widget, ModelRendererSP):
       lin_grad_point = 1 - (track_y - self._rect.y) / self._rect.height
 
       # speed up: 120, slow down: 0
-      path_hue = np.clip(60 + self._acceleration_x[i] * 35, 0, 120)
-
-      saturation = min(abs(self._acceleration_x[i] * 1.5), 1)
-      lightness = np.interp(saturation, [0.0, 1.0], [0.95, 0.70])
-      alpha = np.interp(lin_grad_point, [0.75 / 2.0, 0.75], [1.0, 0.35])
+      accel = self._acceleration_x[i]
+      path_hue = min(max(60 + accel * 35, hue_min), hue_max)
+      saturation = min(abs(accel * 1.5), 1.0)
+      lightness = light - 0.25 * saturation
+      point = float(lin_grad_point)
+      alpha = 1.0 if point <= 0.375 else 0.35 if point >= 0.75 else 1.0 - (0.65 / 0.375) * (point - 0.375)
 
       # Use HSL to RGB conversion
       color = self._hsla_to_color(path_hue / 360.0, saturation, lightness, alpha)

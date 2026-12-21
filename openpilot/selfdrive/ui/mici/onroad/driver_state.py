@@ -96,16 +96,23 @@ class DriverStateRenderer(Widget):
     if DEBUG:
       rl.draw_rectangle_lines_ex(self._rect, 1, rl.RED)
 
-    rl.draw_texture_ex(self._dm_background,
-                       rl.Vector2(self._rect.x, self._rect.y), 0.0, 1.0,
-                       rl.Color(255, 255, 255, int(255 * self._fade_filter.x)))
-
-    rl.draw_texture_ex(self._dm_person,
-                       rl.Vector2(self._rect.x + (self._rect.width - self._dm_person.width) / 2,
-                                  self._rect.y + (self._rect.height - self._dm_person.height) / 2), 0.0, 1.0,
-                       rl.Color(255, 255, 255, int(255 * 0.9 * self._fade_filter.x)))
-
     green_amount = self._color_fade_filter.update(0.0 if self._awareness_unfull else 1.0)
+    # Line mode has its own opaque strokes and per-angle filters.
+    opacity = int(255 * self._fade_filter.x)
+    if opacity:
+      rl.draw_texture_ex(self._dm_background,
+                         rl.Vector2(self._rect.x, self._rect.y), 0.0, 1.0,
+                         rl.Color(255, 255, 255, opacity))
+    elif not self._lines:
+      return
+
+    person_alpha = int(255 * 0.9 * self._fade_filter.x)
+    if person_alpha:
+      rl.draw_texture_ex(self._dm_person,
+                         rl.Vector2(self._rect.x + (self._rect.width - self._dm_person.width) / 2,
+                                    self._rect.y + (self._rect.height - self._dm_person.height) / 2), 0.0, 1.0,
+                         rl.Color(255, 255, 255, person_alpha))
+
     if self.effective_active:
       source_rect = rl.Rectangle(0, 0, self._dm_cone.width, self._dm_cone.height)
       dest_rect = rl.Rectangle(
@@ -125,7 +132,7 @@ class DriverStateRenderer(Widget):
           dest_rect,
           rl.Vector2(dest_rect.width / 2, dest_rect.height / 2),
           self._rotation_filter.x - 90,
-          rl.Color(r, g, b, int(255 * self._fade_filter.x)),
+          rl.Color(r, g, b, opacity),
         )
 
       else:

@@ -5,6 +5,7 @@
 - CPU rasterizer bypasses render texture, scale, clipping, fill or gradient.
 - Padded NV12 loses color on engagement or cabin mirror/brightness breaks.
 - A blit flips, mirrors or corrupts adjacent pixels, or writes through a bound FBO.
+- Scaling allocates per frame, shares scratch between threads or reuses the wrong shape.
 - Empty, fractional, offscreen or rotated targets use the fast path.
 Run big_screen_e2e.py --host with RAYLIB_BACKEND=headless for the pixel cases.
 """
@@ -46,6 +47,21 @@ def check_blit(lib):
     expected = np.repeat(np.repeat(pixels, scale, axis=0), scale, axis=1)
     np.testing.assert_array_equal(actual[23:23 + h, 17:17 + w], expected)
     assert np.count_nonzero(actual) == w * h
+
+  from concurrent.futures import ThreadPoolExecutor
+  with patch.object(np, 'take', wraps=np.take) as take:
+    def scale_buffer(w):
+      assert blit(pixels, rect(0, 0, w, 2))
+      buf = take.call_args.kwargs.get('out')
+      assert buf is not None and buf.shape == (2, w)
+      return buf
+
+    first = scale_buffer(9)
+    assert scale_buffer(9) is first
+    with ThreadPoolExecutor(1) as pool:
+      assert pool.submit(scale_buffer, 9).result() is not first
+    scale_buffer(6)
+    np.testing.assert_array_equal(raw.view(np.uint32)[::-1, :, 0][:2, :6], pixels.repeat(2, axis=1))
 
   raw.fill(0)
   dest = rect(0, 0, 3, 2)

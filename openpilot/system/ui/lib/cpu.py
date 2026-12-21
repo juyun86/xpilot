@@ -4,6 +4,7 @@ The wheel exports rcpu from the CFFI extension but only wraps it in its
 separate nanobind module. Loading that module would create a second renderer.
 """
 import functools
+import threading
 import cffi
 import numpy as np
 import raylib
@@ -68,6 +69,9 @@ def texture_pixels(target) -> np.ndarray | None:
   return np.frombuffer(_ffi.buffer(owner, w * h * 4), dtype=np.uint32).reshape(h, w)
 
 
+_scratch = threading.local()
+
+
 def blit_pixels(pixels: np.ndarray | None, dest) -> bool:
   """Copy opaque top-down pixels only onto the untransformed main screen."""
   if pixels is None or pixels.ndim != 2 or pixels.dtype != np.uint32 or not pixels.size:
@@ -90,7 +94,10 @@ def blit_pixels(pixels: np.ndarray | None, dest) -> bool:
   dst = raw.view(np.uint32)[::-1, :, 0][y:y + h, x:x + w]
   ph, pw = pixels.shape
   if pw != w:
-    pixels = np.take(pixels, _scale_indices(pw, w), axis=1, mode="clip")
+    buf = getattr(_scratch, "horizontal", None)
+    if buf is None or buf.shape != (ph, w):
+      buf = _scratch.horizontal = np.empty((ph, w), dtype=np.uint32)
+    pixels = np.take(pixels, _scale_indices(pw, w), axis=1, out=buf, mode="clip")
   dst[:] = pixels if ph == h else pixels[_scale_indices(ph, h)]
   return True
 
