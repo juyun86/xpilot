@@ -11,6 +11,7 @@ from functools import partial
 import gc
 import os
 os.environ['GMMU'] = '0'
+os.environ.setdefault('AM_POWER_LIMIT', '100')
 from tinygrad.device import Buffer, Device
 import numpy as np
 import threading
