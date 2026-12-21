@@ -1,4 +1,4 @@
-"""Runtime compatibility only. Never select or write an AGNOS image here."""
+"""AGNOS service ownership and standard C3 power initialization."""
 import errno
 import os
 from pathlib import Path
@@ -60,5 +60,10 @@ if __name__ == "__main__":
   # Recheck physical identity under sudo, independent of launch environment overrides.
   model = Path("/sys/firmware/devicetree/base/model").read_bytes().rstrip(b"\0\r\n").decode("ascii")
   profile = Path("/data/hardware_profile")
-  if profile.is_file() and needs_c3_gpio(model, profile.read_text().strip(), Path("/VERSION").read_text().strip()):
+  # As in hardware.profile, a factory-reset tici defaults to standard.
+  try:
+    profile_name = profile.read_text().strip()
+  except FileNotFoundError:
+    profile_name = "standard"
+  if needs_c3_gpio(model, profile_name, Path("/VERSION").read_text().strip()):
     init_c3_gpio(Path("/sys/class/gpio"), grp.getgrnam("gpio").gr_gid)

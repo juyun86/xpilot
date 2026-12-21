@@ -10,14 +10,18 @@ from collections.abc import Generator
 
 import requests
 
-from openpilot.sunnypilot.hardware.agnos import validate_agnos_manifest
+from openpilot.sunnypilot.hardware.agnos import UnsafeBootChainManifest, validate_agnos_manifest
 
 SPARSE_CHUNK_FMT = struct.Struct('H2xI4x')
 
 AGNOS_MANIFEST_FILE = "openpilot/system/hardware/comma/agnos.json"
 
 
-def load_agnos_manifest(manifest_path: str) -> list[dict]:
+def load_agnos_manifest(manifest_path: str, *, for_write: bool = False) -> list[dict]:
+  # Simulated board selection is for offline checks, never a device write or slot swap.
+  if for_write and os.path.isfile("/AGNOS") and os.getenv("SUNNYPILOT_HARDWARE_MODEL_FILE"):
+    raise UnsafeBootChainManifest("Cannot modify AGNOS slots with a hardware model override")
+
   with open(manifest_path) as manifest_file:
     update = json.load(manifest_file)
   validate_agnos_manifest(update)
@@ -217,7 +221,7 @@ def flash_partition(target_slot_number: int, partition: dict, cloudlog, standalo
 
 
 def swap(manifest_path: str, target_slot_number: int, cloudlog) -> None:
-  update = load_agnos_manifest(manifest_path)
+  update = load_agnos_manifest(manifest_path, for_write=True)
   for partition in update:
     if not partition.get('full_check', False):
       clear_partition_hash(target_slot_number, partition)
@@ -232,7 +236,7 @@ def swap(manifest_path: str, target_slot_number: int, cloudlog) -> None:
 
 
 def flash_agnos_update(manifest_path: str, target_slot_number: int, cloudlog, standalone=False) -> None:
-  update = load_agnos_manifest(manifest_path)
+  update = load_agnos_manifest(manifest_path, for_write=True)
 
   cloudlog.info(f"Target slot {target_slot_number}")
 
