@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real GPU E2E for the UI v4 tiles; saves screenshots and result.json.
+"""Real CPU E2E for the UI v4 tiles; saves screenshots and result.json.
 
 Failure modes (listed before implementation):
 1. Offroad tile screen has a viewport, draws mici, or omits a settings tile.
@@ -30,7 +30,7 @@ Failure modes (listed before implementation):
 14. Onroad tiles use the chosen accent, or park/onroad transitions reuse a stale colored texture.
 15. Onroad/drive-edit view drags do not snap, clamp, persist or re-place covered fixed tiles;
     other onroad touches change state or reach mici widgets.
-16. Engaged camera shader output is desaturated, differs from disengaged color, or never renders the production shader.
+16. Padded NV12 changes color on engagement, or cabin mirror/brightness or CPU polygon rendering fails.
 17. Drive edit omits enabled HUD boxes; dragging/toggling does not persist, restart loses it, the onroad renderer ignores
     saved rect/visibility, dragging escapes the view, disabled overlays show, or moving the view loses HUD fractions.
 18. Drive/park add list includes the wrong show; adding/dropping/fixing a tile enters the Driving view; onroad info cannot
@@ -57,6 +57,7 @@ settings actions, store refresh/install, or reboot/reset/uninstall confirmation.
 35. Dragging the edit bar changes layout data, does not move/clamp it, or its moved Park/Drive buttons stop working.
 32. Empty secret lacks Not set, Cancel changes storage, or existing BOOL/range/choices controls change.
 36. Device-scale scissoring clips every HUD preview out of the drive editor.
+38. More than seven active tile caches exhaust software framebuffers or alias each other.
 37. A zh-CHS edit frame draws a codepoint missing from the loaded fallback font.
 """
 import argparse
@@ -71,7 +72,7 @@ import sys
 
 
 def host_check(output):
-  """Host GL composition: real host, NetworkUI and keyboard; fake services, fixture tiles and camera, no device IO."""
+  """Host CPU composition: real host, NetworkUI and keyboard; fake services, fixture tiles and camera, no device IO."""
   import logging
   import os
   import types
@@ -95,7 +96,10 @@ def host_check(output):
   sys.modules['openpilot.selfdrive.ui.ui_state'] = types.SimpleNamespace(
     ui_state=state, UIStatus=types.SimpleNamespace(DISENGAGED=0, ENGAGED=1, LAT_ONLY=2, LONG_ONLY=3),
     ChestnutState=types.SimpleNamespace(LOADING=1, UNCOMPILED=2, FAILED=3, ACTIVE=4), device=types.SimpleNamespace(awake=True))
-  sys.modules['openpilot.sunnypilot.hardware.profile'] = types.SimpleNamespace(HardwareProfile=types.SimpleNamespace(C3XL='c3xl'), get_hardware_profile=lambda: 'pc', has_driver_camera=lambda: True)
+  sys.modules['openpilot.sunnypilot.hardware.profile'] = types.SimpleNamespace(
+    HardwareProfile=types.SimpleNamespace(C3XL='c3xl'), get_hardware_profile=lambda: 'pc', has_driver_camera=lambda: True)
+  if Path('/AGNOS').exists():
+    os.environ['RAYLIB_BACKEND'] = 'headless'
   import pyray as rl
   from openpilot.system.ui.lib.application import gui_app, FontWeight, MouseEvent, MousePos
   from openpilot.system.ui.widgets import Widget
@@ -147,8 +151,10 @@ def host_check(output):
 
   rl.set_trace_log_level(rl.TraceLogLevel.LOG_WARNING)
   rl.init_window(*tiles.SCREEN, 'xpilot host E2E')
-  font = rl.load_font_ex('/System/Library/Fonts/Supplemental/Arial.ttf', 100, None, 0)
-  gui_app._fonts = {weight: font for weight in FontWeight}
+  font_path = root / 'openpilot/selfdrive/assets/fonts/Inter-Medium.ttf'
+  assert font_path.stat().st_size > 1000, 'materialize Inter-Medium.ttf with Git LFS'
+  font = rl.load_font_ex(str(font_path), 100, None, 0)
+  gui_app._fonts = dict.fromkeys(FontWeight, font)
   gui_app._patch_text_functions()
   gui_app._patch_scissor_mode()
   image = rl.gen_image_color(32, 32, rl.WHITE)
@@ -163,23 +169,22 @@ def host_check(output):
   main = Page()
   gui_app._nav_stack = [main]
   host.bind_settings(main, None)
-  # Production camera shader and HUD with deterministic services, NV12 input and fixture icons.
+  # Production camera and HUD with deterministic services, NV12 input and fixture icons.
   import numpy as np
   stream = types.SimpleNamespace(VISION_STREAM_CABIN=2, VISION_STREAM_NARROW_ROAD=0)
-  client = types.SimpleNamespace(width=96, stride=96, height=64, is_connected=lambda: True)
+  client = types.SimpleNamespace(width=96, stride=112, height=64, is_connected=lambda: True)
   sys.modules['openpilot.cereal.visionipc'] = types.SimpleNamespace(VisionStreamType=stream)
   sys.modules['msgq.visionipc'] = types.SimpleNamespace(VisionIpcClient=lambda *a, **kw: client, VisionBuf=object)
   from openpilot.selfdrive.ui.mici.onroad.cameraview import CameraView
-  y = np.zeros((64, 96), dtype=np.uint8)
-  uv = np.zeros((32, 96), dtype=np.uint8)
+  y = np.zeros((68, client.stride), dtype=np.uint8)
+  uv = np.zeros((32, client.stride), dtype=np.uint8)
   for i, (red, green, blue) in enumerate(((.9, .1, .1), (.1, .9, .1), (.1, .1, .9))):
     y[:, i * 32:(i + 1) * 32] = round(255 * (.299 * red + .587 * green + .114 * blue))
     uv[:, i * 32:(i + 1) * 32:2] = round(255 * (-.168736 * red - .331264 * green + .5 * blue + .5))
     uv[:, i * 32 + 1:(i + 1) * 32:2] = round(255 * (.5 * red - .418688 * green - .081312 * blue + .5))
-  camera_frame = types.SimpleNamespace(width=96, height=64, uv_offset=y.size, data=np.concatenate((y.ravel(), uv.ravel())))
+  camera_frame = types.SimpleNamespace(width=96, height=64, stride=client.stride, uv_offset=y.size, data=np.concatenate((y.ravel(), uv.ravel())))
   client.recv = lambda **kw: camera_frame
   camera = CameraView('fixture', stream.VISION_STREAM_NARROW_ROAD)
-  camera._initialize_textures()
   logical = rl.load_render_texture(*tiles.MICI)
   gui_app._host = host
   gui_app.sunnypilot_ui = lambda: True
@@ -242,8 +247,7 @@ def host_check(output):
     host.render()
     rl.end_texture_mode()
     if name:
-      image = rl.load_image_from_texture(target.texture)
-      rl.image_flip_vertical(image)
+      image = read_texture(target.texture)
       check(rl.export_image(image, str(output / (name + '.png'))), 'export ' + name)
       rl.unload_image(image)
 
@@ -281,9 +285,21 @@ def host_check(output):
   def draw_target(default):
     return next(target for source, target in reversed(draw_targets) if np.allclose(source, default, atol=.001))
 
+  def read_texture(texture):
+    # Software texture readback returns blank pixels. Sample the actual composited output.
+    rl.begin_drawing()
+    rl.clear_background(rl.BLACK)
+    rl.draw_texture_pro(texture, rl.Rectangle(0, 0, texture.width, -texture.height), rl.Rectangle(0, 0, texture.width, texture.height),
+                        rl.Vector2(0, 0), 0, rl.WHITE)
+    image = rl.load_image_from_screen()
+    rl.end_drawing()
+    if (texture.width, texture.height) != tiles.SCREEN:
+      rl.image_crop(image, rl.Rectangle(0, 0, texture.width, texture.height))
+    return image
+
   def color():
     e = host._entries[next(iter(host._placed))]
-    image = rl.load_image_from_texture(e.texture.texture)
+    image = read_texture(e.texture.texture)
     pixel = rl.get_image_color(image, 3, 3)
     rgb = (pixel.r, pixel.g, pixel.b)
     rl.unload_image(image)
@@ -351,10 +367,12 @@ def host_check(output):
               page = ListPage()
               rows = [SettingRow(s) for s in settings]
               page.add(*(row.item for row in rows))
-              open_row = lambda i: rows[i].item.callback()
+              def open_row(i, rows=rows):
+                rows[i].item.callback()
             else:
               page = SettingsList(settings)
-              open_row = lambda i: page._choose(settings[i])
+              def open_row(i, page=page):
+                page._choose(settings[i])
             host._open('Plugin settings', page)
             frame(name='g6-' + variant + '-text-secret-rows')
             check('******' in drawn and sentinel not in drawn, '30 secret row content visible')
@@ -424,6 +442,9 @@ def host_check(output):
       gui_app.pop_widgets_to(main, instant=True)
       host._stack = []
       frame()
+    ids = [host._entries[tid].texture.texture.id for tid in host._placed]
+    check(len(ids) > 7 and len(set(ids)) == len(ids) and all(ids), f'38 invalid tile texture IDs: {ids}')
+    cases.append({'id': 38, 'cached_tiles': len(ids)})
     accent = color()
     check(accent == tiles.THEMES['Crimson'], f'14 park lost chosen theme: {accent}')
     state.started = True
@@ -458,8 +479,7 @@ def host_check(output):
     pixel = []
     for events in ([], [event(outside, 0)]):
       frame(events)
-      image = rl.load_image_from_texture(target.texture)
-      rl.image_flip_vertical(image)
+      image = read_texture(target.texture)
       x, y, _, _ = tiles.tile_rect(next(iter(host._placed.values())))
       c = rl.get_image_color(image, x + 3, y + 3)
       pixel.append((c.r, c.g, c.b))
@@ -481,12 +501,15 @@ def host_check(output):
     check(raw is not None and raw['drive'].get('view') == [0, 1], f'T19/15 position not saved: {raw}')
     restarted = screen.BigScreenHost()
     check(tuple(restarted.viewport().__getattribute__(n) for n in ('x', 'y', 'width', 'height')) == wanted, 'T19/15 restart lost view')
+    restarted.close()
     for p in host._place('drive').values():
       x, y, w, h = tiles.tile_rect(p)
       check(not (x < wanted[0] + wanted[2] and wanted[0] < x + w and y < wanted[1] + wanted[3] and wanted[1] < y + h), 'T21/15 tile overlaps view')
     zones = host._zones
     check((zones['view'].x, zones['view'].y, zones['view'].width, zones['view'].height) == wanted, 'T20/15 stale overlay zones')
-    check(host._place('drive')['0'][:2] == (0, 0), 'T21/15 covered fixed tile did not flow')
+    # move_view prefers a vertical swap, but tile 1 stays at (0, 0). The horizontal slot is (6, 3).
+    check(host._place('drive')['1'][:2] == (0, 0) and host._place('drive')['0'][:2] == (6, 3),
+          f"T21/15 covered fixed tile did not flow: {host._place('drive')}")
     drag(center(host._view), (10000, -10000))
     expected = (before[0] + tiles.PITCH, before[1], *before[2:])
     check(tuple(host._view) == expected, f'T20/15 off-screen drop {host._view}')
@@ -503,7 +526,7 @@ def host_check(output):
     state.engaged, state.status = False, 0
     frame(hud=False)
     def camera_pixels():
-      image = rl.load_image_from_texture(logical.texture)
+      image = read_texture(logical.texture)
       pixels = []
       for x in (150, 268, 385):
         c = rl.get_image_color(image, x, 120)
@@ -515,8 +538,44 @@ def host_check(output):
     frame(name='onroad-engaged-camera-color', hud=False)
     engaged = camera_pixels()
     check(engaged == disengaged and all(max(c) - min(c) > 120 for c in engaged), f'16 engaged camera desaturated: {disengaged} -> {engaged}')
-    cases.append({'id': 16, 'input': 'NV12 RGB bars', 'disengaged_rgb': disengaged, 'engaged_rgb': engaged,
-                  'shader': 'production CameraView PC shader; device EGL shader not executed'})
+    check([int(np.argmax(c)) for c in engaged] == [0, 1, 2], f'16 NV12 channels swapped: {engaged}')
+    cabin = CameraView('fixture', stream.VISION_STREAM_CABIN)
+    rl.begin_texture_mode(logical)
+    cabin.render(rl.Rectangle(0, 0, *tiles.MICI))
+    rl.end_texture_mode()
+    mirrored = camera_pixels()
+    cabin.close()
+    check([int(np.argmax(c)) for c in mirrored] == [2, 1, 0] and mirrored != engaged[::-1], f'16 cabin: {mirrored}')
+
+    from openpilot.system.ui.lib.polygon import Gradient, draw_polygon
+    from openpilot.system.ui.lib.cpu import screen as cpu_screen
+    rl.begin_drawing()
+    rl.clear_background(rl.BLACK)
+    draw_polygon(rl.Rectangle(0, 0, 8, 8), np.array([[0, 0], [8, 0], [8, 8], [0, 8]]), rl.WHITE)
+    check(cpu_screen()[-4, 4].tolist() == [255] * 4, '16 CPU screen readback failed')
+    rl.end_drawing()
+    rl.begin_texture_mode(logical)
+    rl.clear_background(rl.BLACK)
+    rl.rl_push_matrix()
+    rl.rl_scalef(2, 2, 1)
+    rl._orig_begin_scissor_mode(20, 0, 150, 120)
+    rect = rl.Rectangle(0, 0, 100, 60)
+    points = np.array([[0, 0], [100, 0], [100, 60], [0, 60]])
+    draw_polygon(rect, points, gradient=Gradient((1, 0), (0, 0), [rl.RED, rl.BLUE], []))
+    draw_polygon(rect, points / 4, rl.WHITE)
+    rl.end_scissor_mode()
+    rl.rl_pop_matrix()
+    rl.end_texture_mode()
+    image = read_texture(logical.texture)
+    def rgb(x, y):
+      c = rl.get_image_color(image, x, y)
+      return [c.r, c.g, c.b]
+    samples = [rgb(10, 10), rgb(30, 10), rgb(40, 80), rgb(160, 80), rgb(180, 80)]
+    rl.unload_image(image)
+    check(samples[0] == samples[4] == [0]*3 and samples[1] == [255]*3 and samples[2][0] > samples[3][0]
+          and samples[2][2] < samples[3][2], f'16 CPU polygon transform/clip: {samples}')
+    cases.append({'id': 16, 'input': 'padded NV12 RGB bars', 'disengaged_rgb': disengaged, 'engaged_rgb': engaged,
+                  'cabin_rgb': mirrored, 'polygon_rgb': samples})
     state.started, state.engaged, state.status = False, False, 0
     host._view_position = (0, 1)  # device layout from the owner report
     host._edit, host._layout = True, 'drive'
@@ -546,14 +605,11 @@ def host_check(output):
       if not tiles.hud_visible(host._hud, 'builtin:set_speed'):
         touch(center(tiles.hud_controls(host._hud_boxes()['builtin:set_speed'], False)['toggle']))
       frame(name='drive-edit-hud-preview')
-      image = rl.load_image_from_texture(target.texture)
-      rl.image_flip_vertical(image)
+      image = read_texture(target.texture)
       vx, vy, vw, vh = host._drive_view()
-      preview_pixels = 0
-      for px in range(int(vx), int(vx + vw)):
-        for py in range(int(vy), int(vy + vh)):
-          c = rl.get_image_color(image, px, py)
-          preview_pixels += (c.r, c.g, c.b) == (255, 0, 255)
+      pixels = np.frombuffer(rl.ffi.buffer(image.data, image.width * image.height * 4), dtype=np.uint8).reshape(image.height, image.width, 4)
+      preview = pixels[int(vy):int(vy + vh), int(vx):int(vx + vw), :3]
+      preview_pixels = int(np.count_nonzero(np.all(preview == (255, 0, 255), axis=2)))
       rl.unload_image(image)
       check(preview_pixels > 0, '36 device-scale scissor clipped every HUD preview')
       cases.append({'id': 36, 'scale': gui_app._scale, 'preview_pixels': preview_pixels})
@@ -747,11 +803,18 @@ msgstr "\u663e\u793a"
     class ActiveAlert:
       def render(self, rect):
         alert_rects.append((rect.x, rect.y, rect.width, rect.height))
-        rl.draw_rectangle_rec(rect, rl.RED)
+        rl.draw_rectangle_rec(rect, rl.Color(237, 17, 67, 255))
     host.onroad_panels = (ActiveAlert(), None, False)
     frame(name='onroad-alert-band')
     from tools.sp_tesla_e2e.tile_layout_check import overlap
-    check(alert_rects and not overlap(alert_rects[-1], host._view), f"active alert overlaps view: {alert_rects}, {host._view}")
+    # The alert receives logical coordinates inside scaled(). Check the painted screen pixels.
+    image = read_texture(target.texture)
+    pixels = np.frombuffer(rl.ffi.buffer(image.data, image.width * image.height * 4), dtype=np.uint8).reshape(image.height, image.width, 4)
+    ys, xs = np.where(np.all(pixels[:, :, :3] == (237, 17, 67), axis=2))
+    rl.unload_image(image)
+    painted = (int(xs.min()), int(ys.min()), int(np.ptp(xs)) + 1, int(np.ptp(ys)) + 1) if xs.size else None
+    check(alert_rects and painted == tiles.alert_band(host._view) and not overlap(painted, host._view),
+          f'active alert outside band: {painted}, {host._view}')
     host.onroad_panels = None
     state.started = False
     host._edit, host._layout = False, 'park'
@@ -762,7 +825,7 @@ msgstr "\u663e\u793a"
       state.started = onroad
       frame(name='onroad-black' if onroad else 'park-black')
       entry = host._entries[next(iter(host._placed))]
-      image = rl.load_image_from_texture(entry.texture.texture)
+      image = read_texture(entry.texture.texture)
       border = rl.get_image_color(image, 1, 1)
       interior = rl.get_image_color(image, 4, 4)
       pixels = np.frombuffer(rl.ffi.buffer(image.data, image.width * image.height * 4), dtype=np.uint8).reshape(-1, 4)
@@ -901,6 +964,11 @@ msgstr "\u663e\u793a"
     (output / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
     print(json.dumps(result, indent=2))
     camera.close()
+    host.close()
+    rl.unload_render_texture(logical)
+    rl.unload_render_texture(target)
+    rl.unload_texture(icon)
+    rl.unload_font(font)
     plugin_ui.draw_in = original_draw_in
     rl.close_window()
     sandbox.cleanup()
@@ -943,7 +1011,7 @@ original_draw_texture_pro = rl.draw_texture_pro
 original_begin_texture_mode = rl.begin_texture_mode
 frame, next_step = 0, 1
 mici_draws, tile_redraws = 0, 0
-in_screenshot, completed = False, False
+completed = False
 pending_events = []
 layout_path = host._layout_params._path(tiles.LAYOUT_PARAM)
 layout_backup = None
@@ -951,14 +1019,14 @@ layout_backup = None
 
 def counting_draw_texture_pro(texture, *rest):
   global mici_draws
-  if not in_screenshot and texture.id == gui_app._render_texture.texture.id:
+  if texture.id == gui_app._render_texture.texture.id:
     mici_draws += 1
   original_draw_texture_pro(texture, *rest)
 
 
 def counting_begin_texture_mode(target):
   global tile_redraws
-  if not in_screenshot and any(e.texture is not None and target.id == e.texture.id for e in host._entries.values()):
+  if any(e.texture is not None and target.id == e.texture.id for e in host._entries.values()):
     tile_redraws += 1
   original_begin_texture_mode(target)
 
@@ -982,33 +1050,13 @@ def center(r):
 
 
 def screenshot(name):
-  global in_screenshot
-  in_screenshot = True
-  target = rl.load_render_texture(2160, 1080)
-  events = gui_app._mouse_events
+  # Called after host.render and before end_drawing, while the composed screen is available.
+  image = rl.load_image_from_screen()
   try:
-    rl.begin_texture_mode(target)
-    try:
-      rl.clear_background(rl.BLACK)
-      gui_app._mouse_events = []
-      texture = gui_app._render_texture.texture
-      view = host.viewport()
-      if view is not None:
-        rl.draw_texture_pro(texture, rl.Rectangle(0, 0, texture.width, -texture.height), view, rl.Vector2(0, 0), 0, rl.WHITE)
-      original_render()  # tile textures were refreshed by this frame's on-screen render
-    finally:
-      rl.end_texture_mode()
-    image = rl.load_image_from_texture(target.texture)
-    try:
-      rl.image_flip_vertical(image)
-      path = args.output / (name + '.png')
-      check(rl.export_image(image, str(path)), f'screenshot export failed: {name}')
-    finally:
-      rl.unload_image(image)
+    path = args.output / (name + '.png')
+    check(rl.export_image(image, str(path)), f'screenshot export failed: {name}')
   finally:
-    gui_app._mouse_events = events
-    rl.unload_render_texture(target)
-    in_screenshot = False
+    rl.unload_image(image)
 
 
 def tap(x, y, phase):
@@ -1113,7 +1161,8 @@ def steps():
       if bundles_for_source('qcom'):
         page._choose('qcom')
         yield 4
-        check(len(host._stack) == 2 and host._stack[-1][0] == 'Small models' and type(host._stack[-1][1]).__name__ == 'BundlesPage', 'Models -> Small models did not push the native bundle list')
+        check(len(host._stack) == 2 and host._stack[-1][0] == 'Small models' and type(host._stack[-1][1]).__name__ == 'BundlesPage',
+              'Models -> Small models did not push the native bundle list')
         check(host._shown is host._stack[-1][1] and host.viewport() is None and mici_draws == 0, 'Small models did not show natively')
         check(len(gui_app._nav_stack) == 1, 'Small models grew the application nav stack')
         screenshot('page-models-small')
@@ -1190,11 +1239,12 @@ def steps():
   check(set(host._placed) == set(data), f'drive edit tiles: {list(host._placed)}, expected {data}')
   default_order = [tid for tid, _, _ in host._layouts['drive'][0] if tid in data]
   free = [cell for cell in tiles.scan(True) if cell not in tiles.blocked(True, host._view_position)]
-  for tid, cell in zip(default_order, free):
+  for tid, cell in zip(default_order, free, strict=False):
     check(tid in host._placed and host._placed[tid][:2] == cell, f'default drive tile {tid}: {host._placed.get(tid)}, expected {cell}')
   for tid, (col, row, size) in host._placed.items():
     cols, rows = tiles.SIZES[size]
-    check(not {(col + c, row + r) for c in range(cols) for r in range(rows)} & tiles.blocked(True, host._view_position), f'drive edit tile {tid} overlaps blocked cells')
+    check(not {(col + c, row + r) for c in range(cols) for r in range(rows)} & tiles.blocked(True, host._view_position),
+          f'drive edit tile {tid} overlaps blocked cells')
   screenshot('edit-drive')
   cases.append({'name': 'edit drive default', 'order': default_order, 'placed': dict(host._placed)})
 
@@ -1282,7 +1332,7 @@ def render():
 
 host.render = render
 try:
-  for should_render, *_ in gui_app.render():
+  for _should_render, *_ in gui_app.render():
     ui_state.update()
     assert not ui_state.started and not ui_state.engaged, 'device must remain offroad and unengaged'
   check(completed, 'E2E closed before all steps completed')
@@ -1312,7 +1362,7 @@ finally:
   rl.begin_texture_mode = original_begin_texture_mode
   host.render = original_render
   result = {'passed': not errors, 'head': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
-            'scope': 'real GPU, production widgets and mapped touch events; layout restored; synthetic onroad; no CAN transmission',
+            'scope': 'real CPU renderer, production widgets and mapped touch events; layout restored; synthetic onroad; no CAN transmission',
             'cases': cases, 'errors': errors}
   (args.output / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
   print(json.dumps(result, indent=2))

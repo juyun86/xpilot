@@ -14,6 +14,7 @@ import math
 import time
 
 import pyray as rl
+from raylib import RL_ATTACHMENT_COLOR_CHANNEL0, RL_ATTACHMENT_TEXTURE2D
 
 from openpilot.cereal import messaging
 from openpilot.common.hardware import HARDWARE
@@ -95,6 +96,7 @@ class BigScreenHost:
   def __init__(self):
     self._params = Params()
     self._layout_params = ParamsView(self._params, LAYOUT_SPEC)
+    self._tile_fbo = 0
     self._entries: dict[str, _Entry] = {}
     for name, tile in load(Tile):  # core slots/ and each plugin's ui.py
       if tile.SPEC.id in self._entries:
@@ -294,8 +296,7 @@ class BigScreenHost:
     return rl.Rectangle(*self._view) if self._view is not None else None
 
   def _refresh_faces(self) -> None:
-    """Redraw changed tile textures here, before gui_app.render begins the screen frame. Switching to a tile texture
-    in the middle of the screen frame makes the tiled GPU resolve and reload the screen, suspected of the onroad tile flicker."""
+    """Finish tile updates before gui_app starts composing the screen."""
     self._now, self._faced = time.monotonic(), {}
     if self._mode == "onroad":
       placed = self._place("drive")
@@ -354,7 +355,7 @@ class BigScreenHost:
         return  # hidden
       unfixed = [(i, s, None if i == self._dock else f) for i, s, f in pinned]
       moved = tiles.move(unfixed, placed, self._dock, cell, True, self._view_position)
-      if dict((i, f) for i, _, f in moved)[self._dock] is None:
+      if {i: f for i, _, f in moved}[self._dock] is None:
         return  # the tile would cover the view
       self._layouts["drive"], self._nav_snap = (moved, hidden), False
     else:
@@ -404,6 +405,15 @@ class BigScreenHost:
     else:
       self._draw_offroad()
 
+  def close(self) -> None:
+    if self._tile_fbo:
+      rl.rl_unload_framebuffer(self._tile_fbo)
+      self._tile_fbo = 0
+    for entry in self._entries.values():
+      if entry.texture is not None:
+        rl.unload_texture(entry.texture.texture)
+        entry.texture = None
+
   def _face(self, e: _Entry, size: str, now: float, px: tuple[int, int] | None = None) -> bool:
     """Bring the tile's cached texture up to date (at px when given); True if there is one to draw."""
     w, h = tiles.SIZES[size]
@@ -411,13 +421,29 @@ class BigScreenHost:
     try:
       if e.texture is None or e.texture.texture.width != w or e.texture.texture.height != h:
         if e.texture is not None:
-          rl.unload_render_texture(e.texture)
+          rl.unload_texture(e.texture.texture)
           e.texture = None
-        e.texture = rl.load_render_texture(w, h)
+        # The software backend supports only seven live framebuffers. Tile pixels
+        # stay in separate textures, but only one tile is ever redrawn at a time.
+        if not self._tile_fbo:
+          self._tile_fbo = rl.rl_load_framebuffer()
+          if not self._tile_fbo:
+            raise RuntimeError("No tile framebuffer available")
+        image = rl.gen_image_color(w, h, rl.BLANK)
+        try:
+          texture = rl.load_texture_from_image(image)
+        finally:
+          rl.unload_image(image)
+        if not texture.id:
+          raise RuntimeError("Cannot allocate tile texture")
+        e.texture = rl.RenderTexture(self._tile_fbo, texture, rl.Texture())
         e.poll.invalidate()
       if e.poll.due(now):
         e.state = e.tile.state(self._sm if self._sm is not None and e.spec.services else ui_state.sm)
       if e.poll.changed(e.state, size):
+        rl.rl_framebuffer_attach(self._tile_fbo, e.texture.texture.id, RL_ATTACHMENT_COLOR_CHANNEL0, RL_ATTACHMENT_TEXTURE2D, 0)
+        if not rl.rl_framebuffer_complete(self._tile_fbo):
+          raise RuntimeError("Cannot attach tile texture")
         rl.begin_texture_mode(e.texture)
         rl.clear_background(rl.BLANK)
         try:

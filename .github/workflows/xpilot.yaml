@@ -65,7 +65,7 @@ jobs:
     - name: XPILOT.md section 11 host checks
       run: |
         set -e
-        for check in static_imports tile_layout_check plugin_host_check manifest_check safety_manifest_check \
+        for check in static_imports ui_cpu_check tile_layout_check plugin_host_check manifest_check safety_manifest_check \
                      phase2_check phase3_check phase4_check store_check offroad_pages_check agnos_update_check ui_translation_check tesla_sleep_shutdown_check; do
           echo "::group::$check"
           python3 tools/sp_tesla_e2e/$check.py > /tmp/xpilot-ci/$check.json
