@@ -33,30 +33,36 @@ def test_c3xl_rejects_changed_boot_chain_image(name: str) -> None:
     validate_agnos_manifest(manifest, HardwareProfile.C3XL)
 
 
-def test_standard_profile_does_not_apply_c3xl_allowlist() -> None:
+def test_standard_profile_does_not_apply_c3xl_allowlist(tmp_path, monkeypatch) -> None:
+  model = tmp_path / "model"
+  model.write_bytes(b"comma tizi")
+  monkeypatch.setenv("SUNNYPILOT_HARDWARE_MODEL_FILE", str(model))
   manifest = read_manifest(STANDARD_MANIFEST)
   next(partition for partition in manifest if partition["name"] == "boot")["hash"] = "0" * 64
   validate_agnos_manifest(manifest, HardwareProfile.STANDARD)
 
 
-def test_standard_manifest_is_official_agnos_19_9() -> None:
+def test_standard_manifest_is_official_agnos_20_8() -> None:
   partitions = {partition["name"]: partition for partition in read_manifest(STANDARD_MANIFEST)}
-  assert partitions["abl"]["hash"] == "29fd7ed1c012e599420764840f9f11286d34dbff4adaf102a447f06d8c5e0b35"
-  assert partitions["boot"]["hash"] == "b9c9b9261fca0cef9e6d9b198fa4b563767e6342afc7a61ab137b2b519260615"
-  assert partitions["system"]["hash_raw"] == "80d9373348ddff2a5d1f534fab3420383939c96f3eba60baab6b15339fc602c7"
+  assert partitions["abl"]["hash"] == "c8270604f6f868ba20c70e93d6829a8a52e2ccec0a648d195632b8002a59bb1c"
+  assert partitions["boot"]["hash"] == "fcf2f84d9eac25c34262f34abea4415c3d6947f4537b3b7d3f2e2b7e47c785c3"
+  assert partitions["system"]["hash_raw"] == "51242fd7fc3802fa56777cc442110a13c671015d6bbd5438bcff7d785c74813f"
 
 
-def test_c3xl_manifest_uses_official_19_9_system_with_validated_boot_chain() -> None:
+def test_c3xl_manifest_uses_official_20_8_system_with_validated_boot_chain() -> None:
   partitions = {partition["name"]: partition for partition in read_manifest(C3XL_MANIFEST)}
   assert partitions["boot"]["hash"] == "0191529aa97d90d1fa04b472d80230b777606459e1e1e9e2323c9519839827b4"
-  assert partitions["system"]["hash_raw"] == "80d9373348ddff2a5d1f534fab3420383939c96f3eba60baab6b15339fc602c7"
+  assert partitions["system"]["hash_raw"] == "51242fd7fc3802fa56777cc442110a13c671015d6bbd5438bcff7d785c74813f"
 
 
 @pytest.mark.parametrize("profile,version,manifest", [
-  ("standard", "19.9", "openpilot/common/hardware/comma/agnos.json"),
-  ("c3xl", "19.9", "openpilot/common/hardware/comma/agnos-c3xl.json"),
+  ("standard", "20.8", "openpilot/common/hardware/comma/agnos.json"),
+  ("c3xl", "20.8", "openpilot/common/hardware/comma/agnos-c3xl.json"),
 ])
-def test_launch_environment_selects_profile_specific_agnos(profile: str, version: str, manifest: str) -> None:
+def test_launch_environment_selects_profile_specific_agnos(profile: str, version: str, manifest: str, tmp_path, monkeypatch) -> None:
+  model = tmp_path / "model"
+  model.write_bytes(b"comma tizi")
+  monkeypatch.setenv("SUNNYPILOT_HARDWARE_MODEL_FILE", str(model))
   env = os.environ.copy()
   env["SUNNYPILOT_HARDWARE_PROFILE"] = profile
   output = subprocess.check_output(
@@ -75,7 +81,7 @@ def test_updater_reads_real_shell_configuration_and_skips_installed_os(monkeypat
   from openpilot.common.hardware.comma import agnos
   monkeypatch.setenv('SUNNYPILOT_HARDWARE_PROFILE', 'c3xl')
   monkeypatch.setattr(updated, 'OVERLAY_MERGED', str(REPO_ROOT))
-  monkeypatch.setattr(updated.HARDWARE, 'get_os_version', lambda: '19.9')
+  monkeypatch.setattr(updated.HARDWARE, 'get_os_version', lambda: '20.8')
   monkeypatch.setattr(agnos, 'flash_agnos_update', lambda *a: pytest.fail('Must not flash an already installed OS'))
   updated.handle_agnos_update()
 
@@ -106,7 +112,7 @@ def test_factory_reset_without_profile_file_uses_device_model(tmp_path, model_na
   env = os.environ.copy()
   env.pop('SUNNYPILOT_HARDWARE_PROFILE', None)
   env['SUNNYPILOT_HARDWARE_PROFILE_FILE'] = str(tmp_path / 'absent-profile')
-  env['SUNNYPILOT_HARDWARE_MODEL_FILE'] = str(model)
+  env['SUNNYPILOT_HARDWARE_MODEL_FILE'] = model.as_posix()
   selected = subprocess.check_output(['bash', '-c',
     'unset AGNOS_VERSION AGNOS_MANIFEST_FILE; source launch_env.sh; printf "%s" "$AGNOS_MANIFEST_FILE"'],
     cwd=REPO_ROOT, env=env, text=True)

@@ -72,6 +72,16 @@ C3_BOOT_CHAIN_ALLOWLIST: Mapping[str, BootChainImage] = {
     hash_raw="32a2174b5f764e95dfc54cf358ba01752943b1b3b90e626149c3da7d5f1830b6",
     size=274432,
   ),
+  "aop": BootChainImage(
+    hash="78b2287ca219a0811b3004c523fa0f4749e4d1fd92be3aba61699305b7943ad1",
+    hash_raw="78b2287ca219a0811b3004c523fa0f4749e4d1fd92be3aba61699305b7943ad1",
+    size=184364,
+  ),
+  "devcfg": BootChainImage(
+    hash="f71df3a86958c093ba3969254c4db025187eef9385427f1ade946742939b43cc",
+    hash_raw="f71df3a86958c093ba3969254c4db025187eef9385427f1ade946742939b43cc",
+    size=40336,
+  ),
   "boot": BootChainImage(
     hash="0191529aa97d90d1fa04b472d80230b777606459e1e1e9e2323c9519839827b4",
     hash_raw="0191529aa97d90d1fa04b472d80230b777606459e1e1e9e2323c9519839827b4",
@@ -85,13 +95,24 @@ def validate_agnos_manifest(partitions: Sequence[dict], profile: HardwareProfile
     device, allowlist = "C3XL", C3XL_BOOT_CHAIN_ALLOWLIST
   else:
     model_file = Path(os.getenv("SUNNYPILOT_HARDWARE_MODEL_FILE", "/sys/firmware/devicetree/base/model"))
-    if not model_file.is_file() or model_file.read_bytes().rstrip(b"\0\r\n ") != b"comma tici":
+    if not model_file.is_file() and not Path("/AGNOS").exists() and not os.getenv("SUNNYPILOT_HARDWARE_MODEL_FILE"):
+      return  # Desktop tooling without a hardware target.
+    try:
+      model = model_file.read_bytes().rstrip(b"\0\r\n ")
+    except OSError as e:
+      raise UnsafeBootChainManifest("Cannot identify AGNOS hardware") from e
+    if model in (b"comma tizi", b"comma mici"):
       return
+    if model != b"comma tici":
+      raise UnsafeBootChainManifest(f"Unknown AGNOS hardware: {model!r}")
     device, allowlist = "C3", C3_BOOT_CHAIN_ALLOWLIST
 
   by_name = {partition.get("name"): partition for partition in partitions}
   if len(by_name) != len(partitions):
     raise UnsafeBootChainManifest("AGNOS manifest contains duplicate or unnamed partitions")
+
+  if by_name.keys() - allowlist.keys() != {"system"}:
+    raise UnsafeBootChainManifest(f"Unexpected {device} AGNOS partition set")
 
   for name, allowed in allowlist.items():
     partition = by_name.get(name)
@@ -108,5 +129,10 @@ def validate_agnos_manifest(partitions: Sequence[dict], profile: HardwareProfile
         f"{device} refuses unvalidated {name!r} image: expected hash={allowed.hash} size={allowed.size}, got hash={actual.hash} size={actual.size}"
       )
 
-    if partition.get("has_ab", True) is not True or partition.get("full_check", False) is not True:
+    # The streaming updater writes before checking the downloaded digest.
+    expected_url = f"https://commadist.azureedge.net/agnosupdate/{name}-{allowed.hash_raw}.img.xz"
+    if partition.get("url") != expected_url or partition.get("sparse") is not False:
+      raise UnsafeBootChainManifest(f"{device} refuses unexpected image source or format for {name!r}")
+
+    if partition.get("has_ab") is not True or partition.get("full_check", False) is not True:
       raise UnsafeBootChainManifest(f"{device} requires full A/B verification for boot-chain partition {name!r}")
