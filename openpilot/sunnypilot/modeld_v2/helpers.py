@@ -21,6 +21,7 @@ import os
 import pickle
 import struct
 import sys
+import threading
 from typing import Any
 
 MAGIC = b"SPTGPLN1"
@@ -30,22 +31,48 @@ RUNTIME_ENVIRONMENT = ("GMMU", "AMD_AQL", "AMD_DISABLE_SDMA", "GRAPH_ONE_KERNEL"
 MAP_NORESERVE = 0x4000  # not in python 3.12's mmap; without it the kernel charges a private writable map up front and, with no swap, refuses a big model
 
 
-def _patch_system_flock_acquire():
-  try:
-    from tinygrad.runtime.support.system import System
-    original_flock_acquire = System.flock_acquire
-    acquired_locks: dict[str, int] = {}
+@contextlib.contextmanager
+def chestnut_init_guard():
+  # tinygrad 8ece4637 leaves the raw flock fd and USB handle open on constructor failure. Track only this loader.
+  from tinygrad.device import Device
+  from tinygrad.runtime.autogen import libusb
+  from tinygrad.runtime.support import system
 
-    def flock_acquire(name: str) -> int:
-      if name in acquired_locks:
-        return acquired_locks[name]
-      lock_file_descriptor = original_flock_acquire(name)
-      acquired_locks[name] = lock_file_descriptor
-      return lock_file_descriptor
-    System.flock_acquire = flock_acquire
-  except (ImportError, AttributeError):
-    pass
-_patch_system_flock_acquire()
+  owner = threading.get_ident()
+  acquire, usb_type = system.System.flock_acquire, system.USB3
+  locks, handles = [], []
+
+  def flock_acquire(name: str) -> int:
+    fd = acquire(name)
+    if threading.get_ident() == owner and name.startswith("am_usb:"):
+      locks.append(fd)
+    return fd
+
+  class TrackedUSB(usb_type):
+    def __init__(self, *args, **kwargs):
+      try:
+        super().__init__(*args, **kwargs)
+      finally:
+        if threading.get_ident() == owner and locks and getattr(self, "handle", None):
+          handles.append(self.handle)
+
+  system.System.flock_acquire, system.USB3 = flock_acquire, TrackedUSB
+  try:
+    yield
+  except BaseException:
+    # A registered device still owns its interface, even if a later upload fails.
+    if "AMD" not in Device._opened_devices:
+      for handle in handles:
+        with contextlib.suppress(Exception):
+          libusb.libusb_release_interface(handle, 0)
+        with contextlib.suppress(Exception):
+          libusb.libusb_close(handle)
+      for fd in locks:
+        with contextlib.suppress(OSError):
+          os.close(fd)
+    raise
+  finally:
+    system.System.flock_acquire, system.USB3 = acquire, usb_type
 
 
 def patch_fetch_fw() -> None:
@@ -162,7 +189,8 @@ def _cache_key(path: str, device_map: dict | None, extra: str = "") -> bytes:
 
 
 def _cache_header_matches(file, path: str, device_map: dict | None, extra: str = "") -> bool:
-  return file.read(struct.unpack("<Q", file.read(8))[0]) == _cache_key(path, device_map, extra)
+  key = _cache_key(path, device_map, extra)
+  return struct.unpack("<Q", file.read(8))[0] == len(key) and file.read(len(key)) == key
 
 
 def cache_is_fresh(path: str, device_map: dict | None = None) -> bool: # entry point for warmup proc
@@ -175,14 +203,23 @@ def cache_is_fresh(path: str, device_map: dict | None = None) -> bool: # entry p
 
 def _read_cache(path: str, parts: dict, device_map: dict | None, extra: str = "") -> dict | None:
   try:
-    with open(f"{path}.cache", "rb") as file:
+    file = open(f"{path}.cache", "rb")
+  except OSError:
+    return None
+  with file:
+    try:
       if not _cache_header_matches(file, path, device_map, extra):
         return None
-      shared: dict = {}
-      buffers = {repr(key): _allocate_buffers(header, blob, device_map, shared) for key, (header, blob) in parts.items()}
-      return type("_Unpickler", (pickle.Unpickler,), {"persistent_load": lambda self, pid: buffers[pid[0]][pid[1]]})(file).load()
-  except Exception:
-    return None
+    except (OSError, struct.error):
+      return None
+    # A rebuild on device failure would open the same USB device again.
+    shared: dict = {}
+    buffers = {repr(key): _allocate_buffers(header, blob, device_map, shared) for key, (header, blob) in parts.items()}
+    try:
+      cached = type("_Unpickler", (pickle.Unpickler,), {"persistent_load": lambda self, pid: buffers[pid[0]][pid[1]]})(file).load()
+    except (OSError, pickle.UnpicklingError, EOFError, AttributeError, ImportError, LookupError, TypeError, ValueError, OverflowError):
+      return None
+    return cached if isinstance(cached, dict) and cached.keys() == parts.keys() else None
 
 
 def _write_cache(path: str, jits: dict, device_map: dict | None, extra: str = "") -> None:
