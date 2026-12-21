@@ -504,7 +504,7 @@ def planner_replay():
   with patch.object(lp.LongitudinalPlannerSP, '__init__', return_value=None), \
        patch.object(lp.LongitudinalPlannerSP, 'update'), \
        patch.object(lp.LongitudinalPlannerSP, 'update_targets', side_effect=lambda self, sm, v, a, cruise: (cruise, a)), \
-       patch.object(lp, 'AccelBoost', return_value=NS(update=lambda sm, a, m, c: a)):
+       patch.object(lp, 'AccelBoost', return_value=NS(reset=lambda: None, update=lambda sm, a, m, c: a)):
     planner = lp.LongitudinalPlanner(CP, structs.CarParamsSP())
     planner.plugin_long_planner = []
     planner.v_desired_filter.x, planner.output_a_target = 100., 2.
@@ -656,7 +656,8 @@ def main():
   result = {'source_commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
             'scope': 'deterministic host replay and Python Panda model; no device/firmware/physical proof',
             'checks': {}, 'deferred': ['Physical handoff, multiprocess IPC and real rlog capture']}
-  for name, check in [('LO16_DRAIN', drain_replay), ('LO1_10_15_host', host_replay), ('LO9_planner', planner_replay), ('LO17_18_integration', integration_replay)]:
+  for name, check in [('LO16_DRAIN', drain_replay), ('LO1_10_15_host', host_replay),
+                      ('LO9_planner', planner_replay), ('LO17_18_integration', integration_replay)]:
     try:
       result['checks'][name] = {'rc': 0, 'evidence': check()}
     except Exception:
