@@ -37,7 +37,7 @@ def _run():
     extra_start = time.monotonic()
     ui_state.update()
     if backend.gpu:
-      gui_app.set_gpu_fps(backend.gpu_fps(ui_state.started, ui_state.chestnut_active, override))
+      gui_app.set_gpu_fps(ui_state.started, backend.gpu_fps(ui_state.started, ui_state.chestnut_active, override))
 
     if should_render:
       # reaffine after power save offlines our core

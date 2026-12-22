@@ -290,6 +290,7 @@ class BigScreenHost:
       top = gui_app.get_active_widget()
       self._mode, self._view = offroad.view_mode(top is self._main, self._is_modal(top))
     if onroad != started:
+      gui_app.note_activity()
       self._theme()
     self._refresh_faces()
     return rl.Rectangle(*self._view) if self._view is not None else None
@@ -558,6 +559,7 @@ class BigScreenHost:
 
   def _show(self, page) -> None:
     if page is not self._shown:
+      gui_app.note_activity()
       if self._shown is not None:
         self._shown.hide_event()
       if page is not None:

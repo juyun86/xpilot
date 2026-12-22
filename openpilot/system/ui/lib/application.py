@@ -147,6 +147,7 @@ class MouseState:
   def __init__(self, scale: float = 1.0):
     self._scale = scale
     self.to_logical: Callable[[float, float], tuple[float, float]] | None = None  # host mode: screen px -> mici px
+    self.pacer = backend.make_pacer()
     self._events: deque[MouseEvent] = deque(maxlen=MOUSE_THREAD_RATE)  # bound event list
     self._prev_mouse_event: list[MouseEvent | None] = [None] * MAX_TOUCH_SLOTS
 
@@ -159,6 +160,12 @@ class MouseState:
     with self._lock:
       events = list(self._events)
       self._events.clear()
+      if self.pacer is not None:
+        self.pacer.wake.clear()
+    if self.pacer is not None:
+      for ev in events:
+        if ev.left_pressed or ev.left_released or ev.left_down or ev.slot in self.pacer.held:
+          self.pacer.touch(ev.slot, ev.left_down)
     return events
 
   def start(self):
@@ -173,9 +180,14 @@ class MouseState:
       self._thread.join()
 
   def _run_thread(self):
+    fd = backend.touch_fd() if self.pacer is not None and self.pacer.adaptive else None
     while not self._exit_event.is_set():
       rl.poll_input_events()
       self._handle_mouse_event()
+      if fd is not None and self.pacer.rate < self.pacer.ceiling and not self.pacer.wake.is_set():
+        if backend.wait_input(fd):
+          continue
+        fd = None
       self._rk.keep_time()
 
   def _handle_mouse_event(self):
@@ -203,6 +215,8 @@ class MouseState:
       if prev is None or ev[:-1] != prev[:-1]:
         with self._lock:
           self._events.append(ev)
+          if self.pacer is not None and (ev.left_pressed or ev.left_down or ev.left_released):
+            self.pacer.wake.set()
         self._prev_mouse_event[slot] = ev
 
 
@@ -234,6 +248,7 @@ class GuiApplication(GuiApplicationExt):
     self._ffmpeg_stop_event: threading.Event | None = None
     self._textures: dict[str, rl.Texture] = {}
     self._target_fps: int = _DEFAULT_FPS
+    self._previous_gpu_rate: int | None = None
     self._last_fps_log_time: float = time.monotonic()
     self._frame = 0
     self._window_close_requested = False
@@ -276,11 +291,13 @@ class GuiApplication(GuiApplicationExt):
   def target_fps(self):
     return self._target_fps
 
-  def set_gpu_fps(self, fps: int):
-    if fps != self._target_fps:
-      rl.set_target_fps(fps)
-      self._target_fps = fps
-      cloudlog.info(f"GPU UI target: {fps} FPS")
+  def note_activity(self):
+    if self._mouse.pacer is not None:
+      self._mouse.pacer.activity()
+
+  def set_gpu_fps(self, started: bool, fps: int):
+    if self._mouse.pacer is not None:
+      self._mouse.pacer.update(started, fps)
 
   def request_close(self):
     self._window_close_requested = True
@@ -357,7 +374,8 @@ class GuiApplication(GuiApplicationExt):
 
       # four display runs slightly faster than 60 FPS, let it dictate rate so we don't drift and drop frames
       vblank_control = HARDWARE.get_device_type() == 'mici'
-      rl.set_target_fps(0 if not backend.gpu and (OFFSCREEN or vblank_control) else fps)
+      rl.set_target_fps(0 if backend.gpu or OFFSCREEN or vblank_control else fps)
+      self.set_gpu_fps(False, fps)
 
       self._target_fps = fps
       self._load_fonts()
@@ -426,6 +444,7 @@ class GuiApplication(GuiApplicationExt):
       # TODO: change these to touch_valid
       prev_widget.set_enabled(False)
 
+    self.note_activity()
     self._nav_stack.append(widget)
     widget.show_event()
     widget.set_enabled(True)
@@ -446,6 +465,7 @@ class GuiApplication(GuiApplicationExt):
       prev_widget = self._nav_stack[idx_to_pop - 1]
       prev_widget.set_enabled(True)
 
+    self.note_activity()
     widget = self._nav_stack.pop(idx_to_pop)
     widget.hide_event()
 
@@ -488,6 +508,9 @@ class GuiApplication(GuiApplicationExt):
       self._nav_stack_ticks.remove(tick_function)
 
   def set_should_render(self, should_render: bool):
+    if should_render != self._should_render:
+      self._previous_gpu_rate = None
+      self.note_activity()
     self._should_render = should_render
 
   def texture(self, asset_path: str, width: int | None = None, height: int | None = None,
@@ -649,7 +672,11 @@ class GuiApplication(GuiApplicationExt):
         if not self._should_render:
           if PC:
             rl.poll_input_events()
-          time.sleep(1 / self._target_fps)
+          if self._mouse.pacer is not None:
+            if not any(ev.left_down for ev in self._mouse_events):
+              self._mouse.pacer.wake.wait(1 / self._mouse.pacer.rate)
+          else:
+            time.sleep(1 / self._target_fps)
           yield False, 0.0, 0.0
           continue
 
@@ -719,6 +746,8 @@ class GuiApplication(GuiApplicationExt):
         if backend.gpu and self._frame == 0:
           backend.ready()
         self._monitor_fps()
+        if self._mouse.pacer is not None:
+          self._mouse.pacer.wait()
         self._frame += 1
 
         if self._profile_render_frames > 0 and self._frame >= self._profile_render_frames:
@@ -850,16 +879,26 @@ class GuiApplication(GuiApplicationExt):
 
   def _monitor_fps(self):
     fps = rl.get_fps()
+    target = self._target_fps
+    if self._mouse.pacer is not None:
+      # Raylib's rolling average includes earlier idle frames on wake.
+      # Compare the completed frame to the rate used for its preceding wait.
+      target = self._previous_gpu_rate
+      self._previous_gpu_rate = self._mouse.pacer.rate
+      elapsed = rl.get_frame_time()
+      if target is None or elapsed <= 0:
+        return
+      fps = 1 / elapsed
 
     # Log FPS drop below threshold at regular intervals
-    if fps < self._target_fps * FPS_DROP_THRESHOLD:
+    if fps < target * FPS_DROP_THRESHOLD:
       current_time = time.monotonic()
       if current_time - self._last_fps_log_time >= FPS_LOG_INTERVAL:
-        cloudlog.warning(f"FPS dropped below {self._target_fps}: {fps}")
+        cloudlog.warning(f"FPS dropped below {target}: {fps}")
         self._last_fps_log_time = current_time
 
     # Strict mode: terminate UI if FPS drops too much
-    if STRICT_MODE and fps < self._target_fps * FPS_CRITICAL_THRESHOLD:
+    if STRICT_MODE and fps < target * FPS_CRITICAL_THRESHOLD:
       cloudlog.error(f"FPS dropped critically below {fps}. Shutting down UI.")
       self.close_ffmpeg()
       os._exit(1)

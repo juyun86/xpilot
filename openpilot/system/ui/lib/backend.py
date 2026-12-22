@@ -2,6 +2,9 @@
 import os
 import sys
 import traceback
+import select
+import threading
+import time
 from pathlib import Path
 
 GPU_DIR = Path('/data/xpilot_ui_gpu_deps')
@@ -17,6 +20,78 @@ def gpu_fps(started: bool, chestnut_active: bool | None, override: str) -> int:
   except ValueError:
     pass
   return 30 if started and chestnut_active is not True else 60
+
+
+class GpuPacer:
+  """Main-thread state. Only wake.set() crosses from the touch thread."""
+  def __init__(self):
+    self.adaptive = os.getenv('XPILOT_GPU_ADAPTIVE', '1') != '0'
+    self.wake = threading.Event()
+    self.held: set[int] = set()
+    self.started = False
+    self.ceiling = 60
+    self.activity()
+
+  def update(self, started: bool, ceiling: int):
+    self.started, self.ceiling = started, ceiling
+
+  def activity(self):
+    self.active_until = time.monotonic() + 1.5
+
+  def touch(self, slot: int, down: bool):
+    if down:
+      self.held.add(slot)
+    else:
+      self.held.discard(slot)
+    self.activity()
+
+  @property
+  def rate(self) -> int:
+    if not self.adaptive or self.held or time.monotonic() < self.active_until:
+      return self.ceiling
+    return min(self.ceiling, 20 if self.started else 10)
+
+  def wait(self):
+    # post103 blocks on drmWaitVBlank after PageFlip. Leave one refresh for
+    # the next draw + swap. A queued touch interrupts only the extra delay.
+    rate = self.rate
+    if rate < 60:
+      self.wake.wait(1 / rate - 1 / 60)
+
+
+def make_pacer() -> GpuPacer | None:
+  return GpuPacer() if gpu else None
+
+
+def touch_fd() -> int | None:
+  # Observe raylib's existing evdev queue. Never open another input device
+  # or read from its descriptor. Fall back to 140 Hz if ambiguous.
+  try:
+    inputs = []
+    for path in Path('/proc/self/fd').iterdir():
+      try:
+        target = path.readlink()
+      except OSError:
+        continue
+      if target.match('/dev/input/event*'):
+        inputs.append((int(path.name), target.name))
+    if len(inputs) == 1:
+      fd, name = inputs[0]
+      if 'touch' in (Path('/sys/class/input') / name / 'device/name').read_text().lower():
+        return fd
+  except OSError:
+    pass
+  return None
+
+
+def wait_input(fd: int) -> bool:
+  try:
+    poller = select.poll()
+    poller.register(fd, select.POLLIN)
+    events = poller.poll(100)
+    return not events or events[0][1] == select.POLLIN
+  except (OSError, ValueError):
+    return False
 
 
 def ready():
