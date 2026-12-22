@@ -9,7 +9,7 @@ import sys
 import pyray as rl
 import threading
 import numpy as np
-from openpilot.system.ui.lib import cpu
+from openpilot.system.ui.lib import backend
 import subprocess
 from contextlib import contextmanager
 from collections.abc import Callable
@@ -24,6 +24,9 @@ from openpilot.system.ui.lib.multilang import FONT_FALLBACK_LANGUAGES, multilang
 from openpilot.common.realtime import Ratekeeper
 
 from openpilot.system.ui.sunnypilot.lib.application import GuiApplicationExt
+
+if not backend.gpu:
+  from openpilot.system.ui.lib import cpu
 
 _DEFAULT_FPS = int(os.getenv("FPS", {'tizi': 20}.get(HARDWARE.get_device_type(), 60)))
 FPS_LOG_INTERVAL = 5  # Seconds between logging FPS drops
@@ -273,6 +276,12 @@ class GuiApplication(GuiApplicationExt):
   def target_fps(self):
     return self._target_fps
 
+  def set_gpu_fps(self, fps: int):
+    if fps != self._target_fps:
+      rl.set_target_fps(fps)
+      self._target_fps = fps
+      cloudlog.info(f"GPU UI target: {fps} FPS")
+
   def request_close(self):
     self._window_close_requested = True
 
@@ -292,10 +301,20 @@ class GuiApplication(GuiApplicationExt):
       signal.signal(signal.SIGTERM, _close)
       atexit.register(self.close)
 
-      if ENABLE_VSYNC:
+      if backend.gpu:
+        fps = backend.gpu_fps(False, None, os.getenv("XPILOT_GPU_FPS", ""))
+        rl.set_config_flags(rl.ConfigFlags.FLAG_MSAA_4X_HINT | rl.ConfigFlags.FLAG_VSYNC_HINT)
+      elif ENABLE_VSYNC:
         rl.set_config_flags(rl.ConfigFlags.FLAG_VSYNC_HINT)
 
       rl.init_window(*(host.size if host else (self._scaled_width, self._scaled_height)), title)
+
+      if backend.gpu:
+        from openpilot.system.ui.lib.egl import init_egl
+        from openpilot.system.ui.lib.shader_polygon import ShaderState
+        if not rl.is_window_ready() or not init_egl():
+          raise RuntimeError("Cannot initialize DRM/EGL")
+        ShaderState.get_instance().initialize()
 
       if self._scale != 1.0 and host is None:
         rl.set_mouse_scale(1 / self._scale, 1 / self._scale)
@@ -338,7 +357,7 @@ class GuiApplication(GuiApplicationExt):
 
       # four display runs slightly faster than 60 FPS, let it dictate rate so we don't drift and drop frames
       vblank_control = HARDWARE.get_device_type() == 'mici'
-      rl.set_target_fps(0 if OFFSCREEN or vblank_control else fps)
+      rl.set_target_fps(0 if not backend.gpu and (OFFSCREEN or vblank_control) else fps)
 
       self._target_fps = fps
       self._load_fonts()
@@ -587,6 +606,9 @@ class GuiApplication(GuiApplicationExt):
     if not PC:
       self._mouse.stop()
 
+    if backend.gpu:
+      from openpilot.system.ui.lib.shader_polygon import cleanup_shader_resources
+      cleanup_shader_resources()
     self.close_ffmpeg()
 
     rl.close_window()
@@ -694,6 +716,8 @@ class GuiApplication(GuiApplicationExt):
 
         rl.end_drawing()
 
+        if backend.gpu and self._frame == 0:
+          backend.ready()
         self._monitor_fps()
         self._frame += 1
 
@@ -705,6 +729,14 @@ class GuiApplication(GuiApplicationExt):
   def font(self, font_weight: FontWeight = FontWeight.NORMAL) -> rl.Font:
     return self._fonts[font_weight]
 
+  @staticmethod
+  def _filter_font(font):
+    if backend.gpu:
+      rl.gen_texture_mipmaps(font.texture)
+      rl.set_texture_filter(font.texture, rl.TextureFilter.TEXTURE_FILTER_TRILINEAR)
+    else:
+      rl.set_texture_filter(font.texture, rl.TextureFilter.TEXTURE_FILTER_BILINEAR)
+
   def fallback_font(self) -> rl.Font:
     language = multilang.language
     if language not in self._fallback_fonts:
@@ -715,7 +747,7 @@ class GuiApplication(GuiApplicationExt):
       with as_file(FONT_DIR) as fspath:
         font = rl.load_font_ex((fspath / NOTO_FONTS[language]).as_posix(), 48,
                                rl.ffi.cast("int *", codepoint_buffer), len(codepoints))
-      rl.set_texture_filter(font.texture, rl.TextureFilter.TEXTURE_FILTER_BILINEAR)
+      self._filter_font(font)
       self._fallback_fonts[language] = font
     return self._fallback_fonts[language]
 
@@ -743,7 +775,7 @@ class GuiApplication(GuiApplicationExt):
         font = rl.load_font_ex((fspath / font_weight_file).as_posix(), 16 if unifont else 200,
                                rl.ffi.cast("int *", codepoint_buffer), len(codepoints))
         if font_weight_file != FontWeight.UNIFONT:
-          rl.set_texture_filter(font.texture, rl.TextureFilter.TEXTURE_FILTER_BILINEAR)
+          self._filter_font(font)
         self._fonts[font_weight_file] = font
     if multilang.requires_font_fallback():
       self.fallback_font()

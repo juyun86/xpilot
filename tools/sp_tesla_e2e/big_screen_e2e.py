@@ -549,6 +549,7 @@ def host_check(output):
 
     from openpilot.system.ui.lib.polygon import Gradient, draw_polygon
     from openpilot.system.ui.lib.cpu import screen as cpu_screen
+    assert not any(f"openpilot.system.ui.lib.{name}" in sys.modules for name in ("egl", "gpu_camera", "shader_polygon"))
     rl.begin_drawing()
     rl.clear_background(rl.BLACK)
     draw_polygon(rl.Rectangle(0, 0, 8, 8), np.array([[0, 0], [8, 0], [8, 8], [0, 8]]), rl.WHITE)

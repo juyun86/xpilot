@@ -14,7 +14,7 @@ import math
 import time
 
 import pyray as rl
-from raylib import RL_ATTACHMENT_COLOR_CHANNEL0, RL_ATTACHMENT_TEXTURE2D
+from openpilot.system.ui.lib import backend
 
 from openpilot.cereal import messaging
 from openpilot.common.hardware import HARDWARE
@@ -89,9 +89,8 @@ class AddTilesPage(ListPage):
 
 class BigScreenHost:
   size = SCREEN
-  # Camera and model publish at 20 Hz; 60 FPS (the tici default) redrew the same frame 3x and doubled UI CPU.
-  # Fixed for the whole process: mici filters take their step from gui_app.target_fps when they are built.
-  fps = 20
+  # GPU pacing follows ui_state after each update. CPU stays at camera rate.
+  fps = 60 if backend.gpu else 20
 
   def __init__(self):
     self._params = Params()
@@ -411,8 +410,36 @@ class BigScreenHost:
       self._tile_fbo = 0
     for entry in self._entries.values():
       if entry.texture is not None:
-        rl.unload_texture(entry.texture.texture)
+        self._release_tile(entry.texture)
         entry.texture = None
+
+  @staticmethod
+  def _release_tile(target):
+    if backend.gpu:
+      rl.unload_render_texture(target)
+    else:
+      rl.unload_texture(target.texture)
+
+  def _allocate_tile(self, w, h):
+    if backend.gpu:
+      target = rl.load_render_texture(w, h)
+      if not rl.is_render_texture_valid(target):
+        raise RuntimeError("Cannot allocate GPU tile")
+      return target
+    # The software backend supports only seven live framebuffers. Tile pixels
+    # stay in separate textures, but only one tile is ever redrawn at a time.
+    if not self._tile_fbo:
+      self._tile_fbo = rl.rl_load_framebuffer()
+      if not self._tile_fbo:
+        raise RuntimeError("No tile framebuffer available")
+    image = rl.gen_image_color(w, h, rl.BLANK)
+    try:
+      texture = rl.load_texture_from_image(image)
+    finally:
+      rl.unload_image(image)
+    if not texture.id:
+      raise RuntimeError("Cannot allocate tile texture")
+    return rl.RenderTexture(self._tile_fbo, texture, rl.Texture())
 
   def _face(self, e: _Entry, size: str, now: float, px: tuple[int, int] | None = None) -> bool:
     """Bring the tile's cached texture up to date (at px when given); True if there is one to draw."""
@@ -421,29 +448,18 @@ class BigScreenHost:
     try:
       if e.texture is None or e.texture.texture.width != w or e.texture.texture.height != h:
         if e.texture is not None:
-          rl.unload_texture(e.texture.texture)
+          self._release_tile(e.texture)
           e.texture = None
-        # The software backend supports only seven live framebuffers. Tile pixels
-        # stay in separate textures, but only one tile is ever redrawn at a time.
-        if not self._tile_fbo:
-          self._tile_fbo = rl.rl_load_framebuffer()
-          if not self._tile_fbo:
-            raise RuntimeError("No tile framebuffer available")
-        image = rl.gen_image_color(w, h, rl.BLANK)
-        try:
-          texture = rl.load_texture_from_image(image)
-        finally:
-          rl.unload_image(image)
-        if not texture.id:
-          raise RuntimeError("Cannot allocate tile texture")
-        e.texture = rl.RenderTexture(self._tile_fbo, texture, rl.Texture())
+        e.texture = self._allocate_tile(w, h)
         e.poll.invalidate()
       if e.poll.due(now):
         e.state = e.tile.state(self._sm if self._sm is not None and e.spec.services else ui_state.sm)
       if e.poll.changed(e.state, size):
-        rl.rl_framebuffer_attach(self._tile_fbo, e.texture.texture.id, RL_ATTACHMENT_COLOR_CHANNEL0, RL_ATTACHMENT_TEXTURE2D, 0)
-        if not rl.rl_framebuffer_complete(self._tile_fbo):
-          raise RuntimeError("Cannot attach tile texture")
+        if not backend.gpu:
+          from raylib import RL_ATTACHMENT_COLOR_CHANNEL0, RL_ATTACHMENT_TEXTURE2D
+          rl.rl_framebuffer_attach(self._tile_fbo, e.texture.texture.id, RL_ATTACHMENT_COLOR_CHANNEL0, RL_ATTACHMENT_TEXTURE2D, 0)
+          if not rl.rl_framebuffer_complete(self._tile_fbo):
+            raise RuntimeError("Cannot attach tile texture")
         rl.begin_texture_mode(e.texture)
         rl.clear_background(rl.BLANK)
         try:

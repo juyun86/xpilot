@@ -5,10 +5,15 @@ import pyray as rl
 from openpilot.cereal.visionipc import VisionStreamType
 from msgq.visionipc import VisionIpcClient, VisionBuf
 from openpilot.common.swaglog import cloudlog
-from openpilot.system.ui.lib import cpu
+from openpilot.system.ui.lib import backend
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.widgets import Widget
 from openpilot.selfdrive.ui.ui_state import ui_state
+
+if backend.gpu:
+  from openpilot.system.ui.lib.gpu_camera import GPUCamera
+else:
+  from openpilot.system.ui.lib import cpu
 
 CONNECTION_RETRY_INTERVAL = 0.2  # seconds between connection attempts
 
@@ -42,6 +47,7 @@ class CameraView(Widget):
     self.frame: VisionBuf | None = None
     self._placeholder_color: rl.Color | None = None
 
+    self._gpu_camera = GPUCamera() if backend.gpu else None
     ui_state.add_offroad_transition_callback(self._offroad_transition)
 
   def _offroad_transition(self):
@@ -77,6 +83,9 @@ class CameraView(Widget):
     return self._stream_type
 
   def close(self) -> None:
+    if getattr(self, "_gpu_camera", None) is not None:
+      self._gpu_camera.close()
+      self._gpu_camera = None
     self._target_client = None
     self.frame = None
     self.available_streams.clear()
@@ -139,7 +148,10 @@ class CameraView(Widget):
     dst_rect = rl.Rectangle(x_offset, y_offset, scale_x, scale_y)
 
     cabin = self._stream_type == VisionStreamType.VISION_STREAM_CABIN
-    cpu.nv12(self.frame, dst_rect, cabin, frame_curve(cabin), self._new_frame)
+    if backend.gpu:
+      self._gpu_camera.draw(self.frame, dst_rect, cabin)
+    else:
+      cpu.nv12(self.frame, dst_rect, cabin, frame_curve(cabin), self._new_frame)
     self._new_frame = False
 
   def _draw_placeholder(self, rect: rl.Rectangle):
@@ -149,6 +161,8 @@ class CameraView(Widget):
   def _ensure_connection(self) -> bool:
     if not self.client.is_connected():
       self.frame = None
+      if backend.gpu:
+        self._gpu_camera.clear()
       self.available_streams.clear()
 
       # Throttle connection attempts
@@ -186,6 +200,8 @@ class CameraView(Widget):
   def _complete_switch(self) -> None:
     """Instantly switch to target stream."""
     cloudlog.debug(f"Switching to {self._target_stream_type}")
+    if backend.gpu:
+      self._gpu_camera.clear()
     # Clean up current resources
     if self.client:
       del self.client

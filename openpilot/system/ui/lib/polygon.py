@@ -5,8 +5,14 @@ from typing import Optional
 import numpy as np
 import pyray as rl
 
-from openpilot.system.ui.lib import cpu
+from openpilot.system.ui.lib import backend
 from openpilot.system.ui.lib.application import gui_app
+
+
+if backend.gpu:
+  from openpilot.system.ui.lib import shader_polygon
+else:
+  from openpilot.system.ui.lib import cpu
 
 
 @dataclass
@@ -69,6 +75,9 @@ def draw_polygon(origin_rect: rl.Rectangle, points: np.ndarray,
   assert (color is not None) != (gradient is not None), "Either color or gradient must be provided"
   if len(points) < 3:
     return
+
+  if backend.gpu:
+    return shader_polygon.draw_polygon(origin_rect, points, color, gradient)
 
   pts = np.ascontiguousarray(points, dtype=np.float32)
   if gradient is not None:
