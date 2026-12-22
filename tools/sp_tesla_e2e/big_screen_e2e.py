@@ -56,6 +56,7 @@ settings actions, store refresh/install, or reboot/reset/uninstall confirmation.
 34. Started in P does not show the offroad screen, a long press does not switch onroad/offroad, or a gear change keeps the switch.
 35. Dragging the edit bar changes layout data, does not move/clamp it, or its moved Park/Drive buttons stop working.
 32. Empty secret lacks Not set, Cancel changes storage, or existing BOOL/range/choices controls change.
+40. Direct driving view uses a texture, corrupts clipped pixels, misses fast blits or fails to restore offroad drawing.
 39. Bound framebuffer readback is blank, swaps channels, flips rows or overwrites a later overlay.
 36. Device-scale scissoring clips every HUD preview out of the drive editor.
 38. More than seven active tile caches exhaust software framebuffers or alias each other.
@@ -72,10 +73,12 @@ from pathlib import Path
 import sys
 
 
-def host_check(output):
+def host_check(output, compare=False):
   """Host CPU composition: real host, NetworkUI and keyboard; fake services, fixture tiles and camera, no device IO."""
   import logging
   import os
+  if compare:
+    os.environ["UI_PROFILE_STAGES"] = "1"
   import types
   root = Path(__file__).resolve().parents[2]
   sys.path[:0] = [str(root), str(root / 'opendbc_repo')]
@@ -208,7 +211,7 @@ def host_check(output):
 
   from openpilot.selfdrive.ui.sunnypilot.mici.onroad.hud_renderer import HudRendererSP
   from tools.sp_tesla_e2e.ui_render_cases import check_onroad
-  check_onroad(state, SM, HudRendererSP)
+  model_type = check_onroad(state, SM, HudRendererSP)
   renderer = HudRendererSP()
   builtin_draws, draw_targets = {}, []
   for name, obj, method in (('torque_bar', renderer._torque_bar, 'render'), ('set_speed', renderer, '_draw_set_speed'),
@@ -311,6 +314,18 @@ def host_check(output):
     return rgb
 
   try:
+    from tools.sp_tesla_e2e.ui_render_cases import check_viewport
+    with patch.object(plugin_ui, 'draw_in', original_draw_in):
+      if compare:
+        from openpilot.system.ui.lib import application
+        for direct, scale in ((True, 1.5), (False, 1.5), (False, 1.0)):
+          with patch.object(application, 'DIRECT_VIEWPORT', direct), patch.object(application, 'HOST_TEXTURE_SCALE', scale):
+            cases.append(check_viewport(state, SM, camera, model_type, HudRendererSP))
+      else:
+        cases.append(check_viewport(state, SM, camera, model_type, HudRendererSP))
+    host._theme()
+    hud_draws.clear()
+    side_draws.clear()
     wifi = types.SimpleNamespace(add_callbacks=lambda **kw: None, process_callbacks=lambda: None, set_active=lambda active: None, ipv4_address='')
     network = NetworkUI(wifi)
     panel = network._wifi_panel
@@ -1020,8 +1035,9 @@ if '--host' in sys.argv:
   host_parser = argparse.ArgumentParser()
   host_parser.add_argument('--host', action='store_true')
   host_parser.add_argument('--output', type=Path, required=True)
+  host_parser.add_argument('--compare-viewports', action='store_true', help='Time direct, 1.5x and 1.0x in the same headless scene')
   host_args = host_parser.parse_args()
-  sys.exit(host_check(host_args.output))
+  sys.exit(host_check(host_args.output, host_args.compare_viewports))
 
 import pyray as rl
 from openpilot.common.params import Params
@@ -1060,7 +1076,7 @@ layout_backup = None
 
 def counting_draw_texture_pro(texture, *rest):
   global mici_draws
-  if texture.id == gui_app._render_texture.texture.id:
+  if gui_app._render_texture is not None and texture.id == gui_app._render_texture.texture.id:
     mici_draws += 1
   original_draw_texture_pro(texture, *rest)
 

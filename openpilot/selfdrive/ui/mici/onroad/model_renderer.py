@@ -11,6 +11,7 @@ from openpilot.selfdrive.locationd.calibrationd import HEIGHT_INIT
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
 from openpilot.selfdrive.ui.mici.onroad import blend_colors
 from openpilot.system.ui.lib.application import gui_app
+from openpilot.system.ui.lib.stages import measured
 from openpilot.system.ui.lib.polygon import draw_polygon, Gradient
 from openpilot.system.ui.widgets import Widget
 
@@ -98,6 +99,7 @@ class ModelRenderer(Widget, ModelRendererSP):
     self._car_space_transform = transform.astype(np.float32)
     self._transform_dirty = True
 
+  @measured('model')
   def _render(self, rect: rl.Rectangle):
     sm = ui_state.sm
 

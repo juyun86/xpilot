@@ -7,6 +7,7 @@ from msgq.visionipc import VisionIpcClient, VisionBuf
 from openpilot.common.swaglog import cloudlog
 from openpilot.system.ui.lib import cpu
 from openpilot.system.ui.lib.application import gui_app
+from openpilot.system.ui.lib.stages import measured
 from openpilot.system.ui.widgets import Widget
 from openpilot.selfdrive.ui.ui_state import ui_state
 
@@ -103,6 +104,7 @@ class CameraView(Widget):
       [0.0, 0.0, 1.0]
     ])
 
+  @measured('nv12')
   def _render(self, rect: rl.Rectangle, /):
     if self._switching:
       self._handle_switch()
@@ -139,7 +141,12 @@ class CameraView(Widget):
     dst_rect = rl.Rectangle(x_offset, y_offset, scale_x, scale_y)
 
     cabin = self._stream_type == VisionStreamType.VISION_STREAM_CABIN
-    cpu.nv12(self.frame, dst_rect, cabin, frame_curve(cabin), self._new_frame)
+    if gui_app.direct_viewport is None:
+      cpu.nv12(self.frame, dst_rect, cabin, frame_curve(cabin), self._new_frame)
+    else:
+      with gui_app.direct_viewport.pixels() as (sx, sy, x, y):
+        dst = rl.Rectangle(x + sx * dst_rect.x, y + sy * dst_rect.y, sx * dst_rect.width, sy * dst_rect.height)
+        cpu.nv12(self.frame, dst, cabin, frame_curve(cabin), self._new_frame)
     self._new_frame = False
 
   def _draw_placeholder(self, rect: rl.Rectangle):

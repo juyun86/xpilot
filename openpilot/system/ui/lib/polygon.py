@@ -72,6 +72,17 @@ def draw_polygon(origin_rect: rl.Rectangle, points: np.ndarray,
 
   pts = np.ascontiguousarray(points, dtype=np.float32)
   if gradient is not None:
-    cpu.polygon(pts, *_gradient_ramp(gradient, origin_rect))
+    colors, tx, ty, t0 = _gradient_ramp(gradient, origin_rect)
   else:
-    cpu.polygon(pts, np.array([_pack(color)], np.uint32))
+    colors, tx, ty, t0 = np.array([_pack(color)], np.uint32), 0., 0., 0.
+  if gui_app.direct_viewport is None:
+    cpu.polygon(pts, colors, tx, ty, t0)
+    return
+
+  with gui_app.direct_viewport.pixels() as (sx, sy, x, y):
+    mapped = np.empty_like(pts)
+    mapped[:, 0] = pts[:, 0] * sx + x
+    mapped[:, 1] = pts[:, 1] * sy + y
+    # Evaluate the logical gradient at the inverse-mapped screen point.
+    tx, ty = tx / sx, ty / sy
+    cpu.polygon(mapped, colors, tx, ty, t0 - tx * x - ty * y)

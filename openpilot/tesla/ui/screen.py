@@ -25,6 +25,7 @@ from openpilot.sunnypilot.hardware.profile import HardwareProfile, get_hardware_
 from openpilot.system.ui.lib import cpu
 from openpilot.system.ui.lib.application import MousePos, gui_app, FontWeight
 from openpilot.system.ui.lib.multilang import tr
+from openpilot.system.ui.lib.stages import measured
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.widgets.list_view import button_item, text_item
 from openpilot.tesla.plugin_params import ParamsView
@@ -273,6 +274,11 @@ class BigScreenHost:
       return self._screen_override == "onroad"
     return str(gear) != "park"
 
+  @property
+  def driving(self) -> bool:
+    return self._mode == "onroad"
+
+  @measured('tiles')
   def viewport(self) -> rl.Rectangle | None:
     onroad = self._mode == "onroad"
     started = self._onroad()
@@ -398,6 +404,7 @@ class BigScreenHost:
 
   # drawing
 
+  @measured('tiles')
   def render(self) -> None:
     if self._mode == "onroad":
       self._draw_tiles(self._place("drive"), self._now)

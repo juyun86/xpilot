@@ -10,6 +10,8 @@ import pyray as rl
 import threading
 import numpy as np
 from openpilot.system.ui.lib import cpu
+from openpilot.system.ui.lib.stages import measured, profile
+from openpilot.system.ui.lib.viewport import DirectViewport
 import subprocess
 from contextlib import contextmanager
 from collections.abc import Callable
@@ -39,9 +41,9 @@ SHOW_FPS = os.getenv("SHOW_FPS") == "1"
 SHOW_TOUCHES = os.getenv("SHOW_TOUCHES") == "1"
 STRICT_MODE = os.getenv("STRICT_MODE") == "1"
 SCALE = float(os.getenv("SCALE", "1.0"))
-# Scale the 536x240 host texture before compositing it into the driving viewport.
-# 1.5x (804x360) balances crispness and CPU software rendering budget on AGNOS 20.8.
-HOST_TEXTURE_SCALE = 1.5
+# Only the driving view can bypass the texture. Keep 804x360 for fallback pages by default.
+DIRECT_VIEWPORT = os.getenv("XPILOT_DIRECT_VIEWPORT", "1") == "1"
+HOST_TEXTURE_SCALE = 1.0 if os.getenv("XPILOT_VIEWPORT_SCALE") in ("1", "1.0") else 1.5
 GRID_SIZE = int(os.getenv("GRID", "0"))
 PROFILE_RENDER = int(os.getenv("PROFILE_RENDER", "0"))
 PROFILE_STATS = int(os.getenv("PROFILE_STATS", "100"))  # Number of functions to show in profile output
@@ -225,6 +227,7 @@ class GuiApplication(GuiApplicationExt):
     self._scaled_height += self._scaled_height % 2
 
     self._render_texture: rl.RenderTexture | None = None
+    self.direct_viewport: DirectViewport | None = None
     self._host = None
     self._ffmpeg_proc: subprocess.Popen | None = None
     self._ffmpeg_queue: queue.Queue | None = None
@@ -278,8 +281,8 @@ class GuiApplication(GuiApplicationExt):
     self._window_close_requested = True
 
   def init_window(self, title: str, fps: int = _DEFAULT_FPS, host=None):
-    """host: big-screen host class (openpilot/tesla/ui/screen.py). The mici UI then renders at 536x240 into a
-    texture drawn at host.viewport(), and host.render() draws around it in screen pixels."""
+    """host: big-screen host class (openpilot/tesla/ui/screen.py). The logical 536x240 mici UI renders at
+    host.viewport(), and host.render() draws around it in screen pixels."""
     with self._startup_profile_context():
       if host is not None:
         self._width, self._height, self._scale = 536, 240, HOST_TEXTURE_SCALE
@@ -300,12 +303,6 @@ class GuiApplication(GuiApplicationExt):
 
       if self._scale != 1.0 and host is None:
         rl.set_mouse_scale(1 / self._scale, 1 / self._scale)
-      if host is not None:
-        self._render_texture = rl.load_render_texture(self._scaled_width, self._scaled_height)
-        if not rl.is_render_texture_valid(self._render_texture):
-          raise RuntimeError("Cannot allocate driving viewport")
-        rl.set_texture_filter(self._render_texture.texture, rl.TextureFilter.TEXTURE_FILTER_POINT)
-
       if RECORD:
         output_fps = fps * RECORD_SPEED
         ffmpeg_args = [
@@ -604,6 +601,47 @@ class GuiApplication(GuiApplicationExt):
   def last_mouse_event(self) -> MouseEvent:
     return self._last_mouse_event
 
+  @staticmethod
+  @measured('clear')
+  def _clear():
+    rl.clear_background(rl.BLACK)
+
+  @measured('hud')
+  def _draw_widgets(self):
+    for widget in self._nav_stack[-self._nav_stack_widgets_to_render:]:
+      widget.render(rl.Rectangle(0, 0, self.width, self.height))
+
+  @measured('readback_blit')
+  def _read_view(self):
+    return cpu.texture_pixels(self._render_texture)
+
+  @measured('readback_blit')
+  def _blit_view(self, pixels, dst_rect):
+    if not cpu.blit_pixels(pixels, dst_rect):
+      src_rect = rl.Rectangle(0, 0, float(self._scaled_width), -float(self._scaled_height))
+      rl.draw_texture_pro(self._render_texture.texture, src_rect, dst_rect, rl.Vector2(0, 0), 0.0, rl.WHITE)
+
+  def _draw_texture(self, visible):
+    if self._render_texture is None:
+      self._render_texture = rl.load_render_texture(self._scaled_width, self._scaled_height)
+      if not rl.is_render_texture_valid(self._render_texture):
+        raise RuntimeError("Cannot allocate mici viewport")
+      rl.set_texture_filter(self._render_texture.texture, rl.TextureFilter.TEXTURE_FILTER_POINT)
+    rl.begin_texture_mode(self._render_texture)
+    try:
+      self._clear()
+      if self._scale != 1.0:
+        rl.rl_push_matrix()
+        rl.rl_scalef(self._scale, self._scale, 1.0)
+      try:
+        self._draw_widgets()
+      finally:
+        if self._scale != 1.0:
+          rl.rl_pop_matrix()
+      return self._read_view() if visible else None
+    finally:
+      rl.end_texture_mode()
+
   def render(self):
     # Pair raylib's last frame interval with the same frame's elapsed work,
     # including the caller's state update and host composition, before frame pacing.
@@ -616,7 +654,7 @@ class GuiApplication(GuiApplicationExt):
         self._render_profiler.enable()
 
       while not (self._window_close_requested or rl.window_should_close()):
-        frame_start = time.monotonic()
+        frame_start = time.perf_counter()
 
         if PC:
           # Thread is not used on PC, need to manually add mouse events
@@ -639,42 +677,39 @@ class GuiApplication(GuiApplicationExt):
         for tick in self._nav_stack_ticks:
           tick()
 
-        if self._render_texture:
+        if self._host is not None:
+          if profile:
+            profile.begin()
           dst_rect = self._host.viewport()
-          pixels = None
-          if dst_rect is not None or self._frame == 0:
-            rl.begin_texture_mode(self._render_texture)
-            rl.clear_background(rl.BLACK)
-            if self._scale != 1.0:
-              rl.rl_push_matrix()
-              rl.rl_scalef(self._scale, self._scale, 1.0)
-            for widget in self._nav_stack[-self._nav_stack_widgets_to_render:]:
-              widget.render(rl.Rectangle(0, 0, self.width, self.height))
-            if self._scale != 1.0:
-              rl.rl_pop_matrix()
-            if dst_rect is not None:
-              pixels = cpu.texture_pixels(self._render_texture)
-            rl.end_texture_mode()
+          direct = DIRECT_VIEWPORT and self._host.driving and dst_rect is not None
+          if direct:
+            rl.begin_drawing()
+            self._clear()
+            self.direct_viewport = DirectViewport(dst_rect, self.width, self.height)
+            try:
+              with self.direct_viewport.drawing():
+                self._draw_widgets()
+            finally:
+              self.direct_viewport = None
+          elif dst_rect is not None or self._frame == 0:
+            pixels = self._draw_texture(dst_rect is not None)
 
           frame_time = rl.get_frame_time()
           yield True, frame_time, cpu_time
 
-          rl.begin_drawing()
-          rl.clear_background(rl.BLACK)
-          src_rect = rl.Rectangle(0, 0, float(self._scaled_width), -float(self._scaled_height))
-          texture = self._render_texture.texture
-          if texture and dst_rect is not None:  # host may return no viewport: tesla/ui/screen.py draws offroad pages natively
-            if not cpu.blit_pixels(pixels, dst_rect):
-              rl.draw_texture_pro(texture, src_rect, dst_rect, rl.Vector2(0, 0), 0.0, rl.WHITE)
+          if not direct:
+            rl.begin_drawing()
+            self._clear()
+            if dst_rect is not None:
+              self._blit_view(pixels, dst_rect)
           self._host.render()
         else:
           rl.begin_drawing()
-          rl.clear_background(rl.BLACK)
+          self._clear()
           if self._scale != 1.0:
             rl.rl_push_matrix()
             rl.rl_scalef(self._scale, self._scale, 1.0)
-          for widget in self._nav_stack[-self._nav_stack_widgets_to_render:]:
-            widget.render(rl.Rectangle(0, 0, self.width, self.height))
+          self._draw_widgets()
           frame_time = rl.get_frame_time()
           yield True, frame_time, cpu_time
           if self._scale != 1.0:
@@ -698,8 +733,12 @@ class GuiApplication(GuiApplicationExt):
         if self._grid_size > 0:
           self._draw_grid()
 
-        cpu_time = time.monotonic() - frame_start
+        end_start = time.perf_counter()
+        cpu_time = end_start - frame_start
         rl.end_drawing()
+        if profile and self._host is not None:
+          mode = ('direct' if direct else f'{self._scale}x') if self._host.driving else 'offroad'
+          profile.finish(mode, frame_start, end_start)
 
         self._monitor_fps()
         self._frame += 1
@@ -767,11 +806,10 @@ class GuiApplication(GuiApplicationExt):
     rl.draw_text_ex = _draw_text_ex_scaled
 
   def _patch_scissor_mode(self):
-    if self._scale == 1.0:
-      return
-
     if not hasattr(rl, "_orig_begin_scissor_mode"):
       rl._orig_begin_scissor_mode = rl.begin_scissor_mode
+    if self._scale == 1.0:
+      return
 
     def _begin_scissor_mode_scaled(x, y, width, height):
       return rl._orig_begin_scissor_mode(
