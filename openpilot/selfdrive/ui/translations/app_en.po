@@ -1874,3 +1874,15 @@ msgstr "Off by default. Powers off after the parked Tesla is silent for 2 minute
 #: openpilot/tesla/ui/pages/device.py:35
 msgid "Shut down when Tesla sleeps"
 msgstr "Shut down when Tesla sleeps"
+
+#: openpilot/tesla/ui/pages/models.py:198 openpilot/tesla/ui/pages/models.py:201
+msgid "small model"
+msgstr "small model"
+
+#: openpilot/tesla/ui/pages/models.py:201
+msgid "status"
+msgstr "status"
+
+#: openpilot/tesla/ui/model_selector.py:55 openpilot/tesla/ui/model_selector.py:59 openpilot/tesla/ui/pages/models.py:105 openpilot/tesla/ui/pages/models.py:200
+msgid "unavailable"
+msgstr "unavailable"
