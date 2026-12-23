@@ -4,7 +4,7 @@ import pyray as rl
 
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.application import FontWeight, gui_app
-from openpilot.system.ui.lib.multilang import tr
+from openpilot.system.ui.lib.multilang import multilang, tr
 from openpilot.system.ui.widgets import DialogResult, Widget
 from openpilot.system.ui.widgets.button import Button
 from openpilot.system.ui.widgets.confirm_dialog import ConfirmDialog, alert_dialog
@@ -30,7 +30,7 @@ class Header(Widget):
 
   def __init__(self, text: str):
     super().__init__()
-    self._text = text.upper()
+    self._text = text.upper() if multilang.language == "en" else tr(text)
     self._rect = rl.Rectangle(0, 0, 0, HEADER_H)
 
   def set_parent_rect(self, parent_rect: rl.Rectangle) -> None:
@@ -122,8 +122,7 @@ class SettingRow:
     self.setting = setting
     self.translate = translate
     self.kind = setting_kind(setting)
-    title = title or setting.label
-    title = tr(title) if translate else title
+    title = tr(title or setting.label)
     if self.kind in ("text", "secret"):
       action = ButtonAction(tr("Edit"), enabled=editable)
       action.set_value(lambda: tr(setting_label(setting, self._value())) if translate else setting_label(setting, self._value()))

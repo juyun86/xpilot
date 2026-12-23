@@ -63,7 +63,7 @@ class UpdateChecker:
         self.responding, self.done_t = False, now
         self.result = tr("up to date") if self.result == tr("checking...") else self.result
       else:
-        self.result = state
+        self.result = tr(state)
       return self.result
     if int(params.get("UpdateFailedCount") or 0) > 0:
       return tr("failed to update")

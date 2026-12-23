@@ -2,12 +2,13 @@
 The host keeps one texture per tile and redraws it only when state() returns something new (or the size changes).
 Text uses one type scale on every tile (VALUE, LINE, TITLE; x2 on medium and up) at fixed rows, so faces line up; a value
 too wide shrinks (not below tiles.MIN_FONT) on the same baseline, lines are cut with "..." and dropped from the end."""
+import re
 from typing import ClassVar
 
 import pyray as rl
 
 from openpilot.system.ui.lib.application import FONT_SCALE, FontWeight, gui_app
-from openpilot.system.ui.lib.multilang import tr
+from openpilot.system.ui.lib.multilang import multilang, tr
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.tesla.ui.tiles import ACCENT, TileSpec, fit_lines, scale
 
@@ -18,17 +19,46 @@ VALUE, LINE, VALUE_TOP = 96, 36, 36  # big value, text lines, top of the value r
 PAD = 16
 
 
+def _tile_text(s: str) -> str:
+  if not s or multilang.language == "en" or not s.isascii():
+    return s
+  translated = tr(s)
+  if translated != s:
+    return translated
+  if date := re.fullmatch(r"([A-Z][a-z]{2}) (\d\d) ([A-Z][a-z]{2})", s):
+    day, number, month = date.groups()
+    if tr(day) != day and tr(month) != month:
+      return tr("{weekday} {day} {month}").format(weekday=tr(day), day=number, month=tr(month))
+  if match := re.fullmatch(r"(\d+ m )(.+)", s):
+    instruction = match[2]
+    key = instruction.capitalize() if instruction.islower() else instruction
+    return match[1] + (tr(key) if tr(key) != key else instruction)
+  if ", " in s:
+    parts = [_tile_text(part) for part in s.split(", ")]
+    return ", ".join(parts)
+  if match := re.fullmatch(r"([A-Za-z -]+) \(exit (\d+)\)", s):
+    return tr("{} (exit {})").format(_tile_text(match[1]), match[2])
+  if s.startswith("then ") and tr(s[5:].capitalize()) != s[5:].capitalize():
+    return tr("then {}").format(tr(s[5:].capitalize()))
+  if match := re.fullmatch(r"(\d+) min remaining", s):
+    return tr("{} min remaining").format(match[1])
+  if match := re.fullmatch(r"Maneuver (\d+)", s):
+    return tr("Maneuver {}").format(match[1])
+  return s
+
+
 def text_w(weight: FontWeight, text: str, size: int) -> float:
-  return measure_text_cached(gui_app.font(weight), text, size).x
+  return measure_text_cached(gui_app.font(weight), _tile_text(text), size).x
 
 
 def text(weight: FontWeight, s: str, x: float, y: float, size: int, color=rl.WHITE) -> None:
   # gui_app scales rl.draw_text_ex by FONT_SCALE but not rl.measure_text_ex; undo it so size is real px and text_w is exact
-  rl.draw_text_ex(gui_app.font(weight), s, rl.Vector2(x, y), size / FONT_SCALE, 0, color)
+  rl.draw_text_ex(gui_app.font(weight), _tile_text(s), rl.Vector2(x, y), size / FONT_SCALE, 0, color)
 
 
 def clip(weight: FontWeight, s: str, size: int, w: float) -> str:
   """s, or its longest prefix plus "..." that fits w px."""
+  s = _tile_text(s)
   if text_w(weight, s, size) <= w:
     return s
   while s and text_w(weight, s + "...", size) > w:

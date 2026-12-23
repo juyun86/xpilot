@@ -11,6 +11,7 @@ from openpilot.tesla import manifest as mf
 from openpilot.tesla.manifest import CATEGORIES, conflicting
 from openpilot.tesla.plugin_params import ParamsView
 from openpilot.tesla.plugins import FAULTS_PARAM, LOAD_ERRORS, PLUGINS, REQUIRED_ROLES, PluginMsgs, is_enabled, missing_roles, resolve
+from openpilot.system.ui.lib.alert_i18n import translate_alert_text, translate_offroad_alert
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.lib.multilang import tr_noop
 
@@ -82,7 +83,7 @@ def plugin_notifications() -> list[tuple[int, str]]:
     text, severity = payload.get("text"), payload.get("severity", 0)
     if not isinstance(text, str) or type(severity) is not int or not (text := text.strip()[:80]):
       continue
-    notifications.append((max(0, min(1, severity)), f"{source}: {text}"))
+    notifications.append((max(0, min(1, severity)), f"{source}: {translate_alert_text(text)}"))
   return notifications
 
 
@@ -90,11 +91,11 @@ def offroad_alerts(params) -> list[tuple[int, str]]:
   """(severity, text) of the active offroad alerts (alertmanager.set_offroad_alert), most severe first."""
   alerts = [(1, tr("No {} plugin: driving assistance unavailable").format(role)) for role in missing_roles(params)]
   warnings = ParamsView(params, mf.UPDATE_SPECS).get(mf.UPDATE_COMPAT_PARAM) or {}
-  alerts += [(1, tr("System update plugin incompatibility: {}: {}").format(name, reason)) for name, reason in warnings.items()]
+  alerts += [(1, tr("System update plugin incompatibility: {}: {}").format(name, translate_alert_text(reason))) for name, reason in warnings.items()]
   for key in OFFROAD_ALERT_KEYS:
     alert = params.get(key)
     if alert:
-      alerts.append((alert.get("severity", 0), alert.get("text", key).replace("%1", alert.get("extra", ""))))
+      alerts.append((alert.get("severity", 0), translate_offroad_alert(alert.get("text", key), alert.get("extra", ""))))
   alerts += plugin_notifications()
   return sorted(alerts, key=lambda a: -a[0])
 
@@ -119,7 +120,7 @@ def plugin_status(plugin, faults, conflicts) -> str:
       return tr("inactive")
     return tr("conflict")
   if (mf.INSTALL_DIR / plugin.NAME).is_dir():
-    return store.plugin_state(plugin.NAME, plugin.MANIFEST.version)
+    return tr(store.plugin_state(plugin.NAME, plugin.MANIFEST.version))
   return ""
 
 
@@ -178,11 +179,11 @@ def switch_plugin(plugin, value: bool, params, jobs=None) -> str | None:
   if value:
     ok, reason = mf.compatible(plugin.MANIFEST, mf.HOST_CAPS)
     if not ok:
-      return reason
+      return translate_alert_text(reason)
     needs = plugin.MANIFEST.requires.get("plugins", []) if plugin.MANIFEST else []
     missing = [n for n in needs if not any(p.NAME == n and is_enabled(p, params) for p in PLUGINS)]
     if missing:
-      return tr("turn on first: {}").format(", ".join(next((p.TITLE for p in PLUGINS if p.NAME == n), "") or n for n in missing))
+      return tr("turn on first: {}").format(", ".join(next((tr(p.TITLE) for p in PLUGINS if p.NAME == n), "") or n for n in missing))
   if plugin.ENABLE_PARAM is None:
     return
   changes, error = switch_changes(plugin.NAME, value, [(p.NAME, p.PRIORITY, p.CLAIMS, p.ENABLE_PARAM) for p in PLUGINS],
@@ -205,7 +206,7 @@ def editable(state=None) -> bool:
 
 
 def setting_kind(setting) -> str:
-  """text/secret, toggle, stepper (numeric range: -/+), buttons (≤5 choices), or cycle (stepping to the next choice)."""
+  """text/secret, toggle, stepper (numeric range: -/+), buttons (<=5 choices), or cycle (stepping to the next choice)."""
   if setting.type in ("text", "secret"):
     return setting.type
   if setting.range is None and setting.choices is None:
@@ -282,7 +283,7 @@ class StoreJobs:
   def fetch(self) -> None:
     self.status = tr("loading...")
     entries, error = store.fetch_index()
-    self.entries, self.status, self.dirty = entries, error or tr("{} plugins").format(len(entries)), True
+    self.entries, self.status, self.dirty = entries, translate_alert_text(error) if error else tr("{} plugins").format(len(entries)), True
     self.failed = bool(error)
 
   def current(self, pid: str) -> store.IndexEntry | None:
@@ -300,11 +301,11 @@ class StoreJobs:
       return
     if have is not None and (entry is None or have == entry.version or not entry.installable):
       error = store.uninstall(pid)
-      self.status = f"{pid}: {error}"[:60] if error else tr("removed {}: restart to apply").format(pid)
+      self.status = f"{pid}: {translate_alert_text(error)}"[:60] if error else tr("removed {}: restart to apply").format(pid)
     elif entry.installable:
       self.status = tr("installing {}...").format(entry.id)
       error = store.install(entry, activate=have is None, offroad=self.offroad)
-      self.status = f"{entry.id}: {error}"[:60] if error else (
+      self.status = f"{entry.id}: {translate_alert_text(error)}"[:60] if error else (
         tr("enabled {}: restarting").format(entry.id) if have is None else tr("installed {}: restart to apply").format(entry.id)
       )
 
@@ -332,5 +333,5 @@ class StoreJobs:
       now = time.monotonic()
       if cached is None or now - cached[0] >= 1:
         cached = self.states[key] = (now, store.plugin_state(entry.id, have))
-      return tr("v{} {}").format(have, cached[1])
+      return tr("v{} {}").format(have, tr(cached[1]))
     return tr("v{} -> v{}").format(have, entry.version) if have else tr("v{}").format(entry.version)
