@@ -25,7 +25,7 @@ def _build() -> tuple[str, str, str]:
 
 def _network() -> str:
   try:
-    return str(ui_state.sm["deviceState"].networkType).replace("NetworkType.", "")
+    return tr(str(ui_state.sm["deviceState"].networkType).replace("NetworkType.", ""))
   except Exception:
     return tr("unknown")
 

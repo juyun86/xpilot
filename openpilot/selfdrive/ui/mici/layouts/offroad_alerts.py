@@ -14,6 +14,7 @@ from openpilot.system.ui.widgets import Widget
 from openpilot.system.ui.widgets.label import UnifiedLabel
 from openpilot.system.ui.widgets.scroller import Scroller
 from openpilot.system.ui.lib.application import gui_app, FontWeight, TextAlignment, TextAlignmentVertical
+from openpilot.system.ui.lib.alert_i18n import translate_offroad_alert
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.tesla.ui.offroad import plugin_notifications
 
@@ -96,7 +97,7 @@ class AlertItem(Widget):
   def _split_text(self, text: str) -> tuple[str, str]:
     """Split text into title (first sentence) and body (remaining text)."""
     # Find the end of the first sentence (period, exclamation, or question mark followed by space or end)
-    match = re.search(r'[.!?](?:\s+|$)', text)
+    match = re.search(r'[.!?](?:\s+|$)|[\u3002\uff01\uff1f]', text)
     if match:
       # Found a sentence boundary - split at the end of the sentence
       title = text[:match.start()].strip()
@@ -301,7 +302,7 @@ class MiciOffroadAlerts(Scroller):
             version, date = parts[0], parts[3]
             version_string = f"\nsunnypilot {version}, {date}\n"
 
-        update_alert_data.text = f"Update available {version_string}. Click to update. Read the release notes at blog.comma.ai."
+        update_alert_data.text = tr("Update available {}. Click to update. Read the release notes at blog.comma.ai.").format(version_string)
         update_alert_data.visible = True
         active_count += 1
       else:
@@ -317,7 +318,7 @@ class MiciOffroadAlerts(Scroller):
       alert_json = pending_params[alert_data.key]
 
       if alert_json:
-        text = alert_json.get("text", "").replace("%1", alert_json.get("extra", ""))
+        text = translate_offroad_alert(alert_json.get("text", ""), alert_json.get("extra", ""))
 
       if text and not alert_data.visible:
         # Bump newly visible alerts to the top, severity sort keeps it at the top of its category

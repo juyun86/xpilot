@@ -947,6 +947,26 @@ msgstr "Auto identifies the car when it starts. Pick a model only if it is not r
 msgid "Big models"
 msgstr "Big models"
 
+#: openpilot/tesla/ui/tile.py:46
+msgid "Maneuver {}"
+msgstr "Maneuver {}"
+
+#: openpilot/tesla/ui/tile.py:42
+msgid "then {}"
+msgstr "then {}"
+
+#: openpilot/tesla/ui/tile.py:31
+msgid "{weekday} {day} {month}"
+msgstr "{weekday} {day} {month}"
+
+#: openpilot/tesla/ui/tile.py:40
+msgid "{} (exit {})"
+msgstr "{} (exit {})"
+
+#: openpilot/tesla/ui/tile.py:44
+msgid "{} min remaining"
+msgstr "{} min remaining"
+
 #: openpilot/tesla/ui/tiles.py:23
 msgid "Black"
 msgstr "Black"

@@ -5,9 +5,9 @@ Downloaded plugins are reviewed but not signed."""
 from openpilot.selfdrive.ui.mici.widgets.button import BigButton
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.application import gui_app
-from openpilot.system.ui.lib.multilang import tr
+from openpilot.system.ui.lib.multilang import multilang, tr
 from openpilot.system.ui.widgets.scroller import NavScroller
-from openpilot.tesla.ui.offroad import StoreJobs
+from openpilot.tesla.ui.offroad import StoreJobs, CATEGORY_LABELS
 
 
 class StorePage(NavScroller):
@@ -31,7 +31,8 @@ class StorePage(NavScroller):
       jobs.dirty = False
       for entry in jobs.entries:
         if entry.id not in self._rows:
-          row = BigButton(tr(entry.name), description=f'{tr(entry.description)}\n\n{entry.author} - {entry.category} - {entry.id}' +
+          category = entry.category if multilang.language == "en" else tr(CATEGORY_LABELS.get(entry.category, entry.category))
+          row = BigButton(tr(entry.name), description=f'{tr(entry.description)}\n\n{entry.author} - {category} - {entry.id}' +
                                                   '\n' + tr('Install & enable restarts while parked.'))
           row.set_click_callback(lambda pid=entry.id: jobs.run(lambda: jobs.act(pid)))
           row.set_enabled(lambda pid=entry.id: jobs.can_act(pid))

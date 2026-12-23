@@ -6,6 +6,7 @@ Plugins whose manifest or code failed to load are listed at the top. Changes app
 from openpilot.selfdrive.ui.mici.widgets.button import BigButton, BigToggle
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.application import gui_app
+from openpilot.system.ui.lib.alert_i18n import translate_alert_text
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.tesla.manifest import CATEGORIES
 from openpilot.tesla.plugins import FAULTS_PARAM, LOAD_ERRORS, PLUGINS, is_enabled, resolve, view
@@ -60,7 +61,7 @@ class PluginsPage(SettingsList):
     store_btn.set_click_callback(lambda: gui_app.push_widget(store_page))
     self._scroller.add_widget(store_btn)
     for name, error in LOAD_ERRORS.items():
-      broken = BigButton(tr('Failed: {}').format(name), description=error)
+      broken = BigButton(tr('Failed: {}').format(name), description=translate_alert_text(error))
       broken.set_enabled(False)
       self._scroller.add_widget(broken)
     self.categories = []

@@ -1,4 +1,5 @@
 """Plugin text/secret editing with the existing Wi-Fi keyboard; values stay out of messages."""
+from openpilot.system.ui.lib.alert_i18n import translate_alert_text
 from openpilot.system.ui.lib.multilang import tr
 import pyray as rl
 
@@ -17,7 +18,7 @@ class SettingInput(InputBox):
   def add_char_at_cursor(self, char):
     value = self.text[:self._cursor_position] + char + self.text[self._cursor_position:]
     error = self.setting.input_error(value)
-    self.keyboard.set_title(tr(self.setting.label), error)
+    self.keyboard.set_title(tr(self.setting.label), translate_alert_text(error))
     if error:
       return False
     return super().add_char_at_cursor(char)
@@ -58,7 +59,7 @@ def edit_text_setting(setting, params, refresh) -> None:
     if result == DialogResult.CONFIRM and editable():
       error = setting.input_error(keyboard.text)
       if error:
-        keyboard.set_title(tr(setting.label), error)
+        keyboard.set_title(tr(setting.label), translate_alert_text(error))
         gui_app.push_widget(keyboard)
         return
       params.put(setting.key, keyboard.text, block=True)

@@ -7,6 +7,7 @@ import pyray as rl
 
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.application import gui_app
+from openpilot.system.ui.lib.alert_i18n import translate_alert_text
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.widgets import Widget
 from openpilot.system.ui.widgets.button import Button, ButtonStyle
@@ -125,7 +126,7 @@ class PluginsPage(Widget):
     self.sections: list[tuple[str, ListPage]] = []
     if LOAD_ERRORS:
       page = ListPage()
-      page.add(*[ListItem(name, description=error, action_item=TextAction(tr("failed"))) for name, error in LOAD_ERRORS.items()])
+      page.add(*[ListItem(name, description=translate_alert_text(error), action_item=TextAction(tr("failed"))) for name, error in LOAD_ERRORS.items()])
       self.sections.append((tr("Failed"), page))
     for title, plugins, entries in market_sections(jobs.entries):
       page = ListPage()

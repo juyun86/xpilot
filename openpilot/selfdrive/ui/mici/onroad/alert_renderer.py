@@ -4,7 +4,9 @@ from typing import NamedTuple
 import pyray as rl
 import random
 import string
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from openpilot.system.ui.lib.alert_i18n import translate_alert_text, visual_len
+from openpilot.system.ui.lib.multilang import multilang
 from openpilot.cereal import messaging, log
 from opendbc.car.structs import car
 from openpilot.selfdrive.ui.ui_state import ui_state
@@ -123,6 +125,9 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
 
   def get_alert(self, sm: messaging.SubMaster) -> Alert | None:
     """Generate the current alert based on selfdrive state."""
+    def localized(alert):
+      return replace(alert, text1=translate_alert_text(alert.text1), text2=translate_alert_text(alert.text2))
+
     ss = sm['selfdriveState']
 
     # Check if selfdriveState messages have stopped arriving
@@ -133,22 +138,23 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
       # 1. Never received selfdriveState since going onroad
       waiting_for_startup = recv_frame < ui_state.started_frame
       if waiting_for_startup and time_since_onroad > 10:
-        return ALERT_STARTUP_PENDING
+        return localized(ALERT_STARTUP_PENDING)
 
       # 2. Lost communication with selfdriveState after receiving it
       if COMMA_HARDWARE and not waiting_for_startup:
         ss_missing = time.monotonic() - sm.recv_time['selfdriveState']
         if ss_missing > SELFDRIVE_STATE_TIMEOUT:
           if ss.enabled and (ss_missing - SELFDRIVE_STATE_TIMEOUT) < SELFDRIVE_UNRESPONSIVE_TIMEOUT:
-            return ALERT_CRITICAL_TIMEOUT
-          return ALERT_CRITICAL_REBOOT
+            return localized(ALERT_CRITICAL_TIMEOUT)
+          return localized(ALERT_CRITICAL_REBOOT)
 
     # No alert if size is none
     if ss.alertSize == 0:
       return None
 
     # Return current alert
-    ret = Alert(text1=ss.alertText1, text2=ss.alertText2, size=ss.alertSize.raw, status=ss.alertStatus.raw,
+    ret = Alert(text1=translate_alert_text(ss.alertText1), text2=translate_alert_text(ss.alertText2),
+                size=ss.alertSize.raw, status=ss.alertStatus.raw,
                 visual_alert=ss.alertHudVisual, alert_type=ss.alertType)
     self._prev_alert = ret
     return ret
@@ -308,12 +314,13 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
   def _draw_text(self, alert: Alert, alert_layout: AlertLayout) -> None:
     icon_side = alert_layout.icon.side if alert_layout.icon is not None else None
 
-    # TODO: hack
-    alert_text1 = alert.text1.lower().replace('calibrating: ', 'calibrating:\n')
+    english = multilang.language == "en"
+    alert_text1 = alert.text1.lower().replace('calibrating: ', 'calibrating:\n') if english else alert.text1
     # TODO: there should be a common way to determine font size based on text length to maximize rect
-    if len(alert_text1) <= 12:
+    title_len = visual_len(alert_text1)
+    if title_len <= 12:
       font_size = 92 - 10
-    elif len(alert_text1) <= 16:
+    elif title_len <= 16:
       font_size = 70
     else:
       font_size = 64 - 10
@@ -333,10 +340,14 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
     self._alert_text1_label.set_text(alert_text1)
     self._alert_text1_label.set_text_color(color)
     self._alert_text1_label.set_font_size(font_size)
+    if not english:
+      while font_size > 30 and self._alert_text1_label.get_content_height(int(text_rect1.width)) > text_rect1.height * (0.65 if alert.text2 else 1):
+        font_size -= 4
+        self._alert_text1_label.set_font_size(font_size)
     self._alert_text1_label.set_alignment(TextAlignment.LEFT if icon_side != 'left' else TextAlignment.RIGHT)
     self._alert_text1_label.render(text_rect1)
 
-    alert_text2 = alert.text2.lower()
+    alert_text2 = alert.text2.lower() if english else alert.text2
 
     # randomize chars and length for testing
     if DEBUG:
@@ -348,22 +359,29 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
     if alert_text2:
       last_line_h = self._alert_text1_label.rect.y + self._alert_text1_label.get_content_height(int(alert_layout.text_rect.width))
       last_line_h -= 4
-      if len(alert_text2) > 24:
+      body_len = visual_len(alert_text2)
+      if body_len > 24:
         small_font_size = 32
-      elif len(alert_text2) > 18:
+      elif body_len > 18:
         small_font_size = 36
       else:
         small_font_size = 40
+      # A docked alert band may start far below the screen origin.
+      bottom = alert_layout.text_rect.height + (0 if english else alert_layout.text_rect.y)
       text_rect2 = rl.Rectangle(
         alert_layout.text_rect.x,
         last_line_h,
         alert_layout.text_rect.width,
-        alert_layout.text_rect.height - last_line_h
+        bottom - last_line_h
       )
       color = rl.Color(255, 255, 255, int(255 * 0.65 * self._alpha_filter.x))
 
       self._alert_text2_label.set_text(alert_text2)
       self._alert_text2_label.set_text_color(color)
       self._alert_text2_label.set_font_size(small_font_size)
+      if not english:
+        while small_font_size > 20 and self._alert_text2_label.get_content_height(int(text_rect2.width)) > text_rect2.height:
+          small_font_size -= 2
+          self._alert_text2_label.set_font_size(small_font_size)
       self._alert_text2_label.set_alignment(TextAlignment.LEFT if icon_side != 'left' else TextAlignment.RIGHT)
       self._alert_text2_label.render(text_rect2)
