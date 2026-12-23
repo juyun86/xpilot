@@ -31,6 +31,14 @@ def _refuse(plugin, claim: str, params) -> str | None:
   return reason
 
 
+def run_local_model(plugin, profile) -> None:
+  """Only the selected perception process may start a local model using the host's SP publisher."""
+  if reason := _refuse(plugin, "role:perception.model", _params()):
+    raise PermissionError(reason)
+  from openpilot.selfdrive.modeld.modeld import main
+  main(local_stock=True, local_profile=profile)
+
+
 def reboot(plugin) -> str | None:
   params = _params()
   if reason := _refuse(plugin, "power", params):

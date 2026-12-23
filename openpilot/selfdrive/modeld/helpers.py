@@ -1,9 +1,11 @@
 import sys
+import threading
 import time
 from pathlib import Path
 
 from openpilot.common.hardware import AGNOS
-from openpilot.common.hardware.usb import USB_DEVICES_PATH, is_chestnut_runtime_device
+from openpilot.common.hardware.usb import USB_DEVICES_PATH, get_usb_state, is_chestnut_runtime_device
+from openpilot.common.swaglog import cloudlog
 
 MODELS_DIR = Path(__file__).resolve().parent / 'models'
 
@@ -30,13 +32,51 @@ def chestnut_present() -> bool:
       pass
   return False
 
-def wait_for_chestnut(timeout: float = 10.) -> None:
+
+class ChestnutLinkError(RuntimeError):
+  pass
+
+
+def wait_for_chestnut(timeout: float = 10., *, require_fast_link=False) -> None:
   # the cable is detected before chestnut enumerates
   st = time.monotonic()
   while not chestnut_present():
     if time.monotonic() - st > timeout:
       raise TimeoutError("chestnut did not enumerate")
     time.sleep(0.1)
+
+  if require_fast_link:
+    speeds = [d["speedMbps"] for d in get_usb_state() if is_chestnut_runtime_device(d)]
+    if not speeds or min(speeds) < 5000:
+      raise ChestnutLinkError("Chestnut USB link unavailable or below 5000 Mbps")
+
+
+def load_chestnut(factory, params, timeout: float, *, require_big=False):
+  model = None
+
+  def load_big():
+    nonlocal model
+    try:
+      wait_for_chestnut(require_fast_link=require_big)
+      candidate = factory()
+      candidate.warmup()
+      model = candidate
+    except Exception:
+      cloudlog.exception("big model load failed")
+
+  loader = threading.Thread(target=load_big, daemon=True)
+  loader.start()
+  loader.join(timeout)
+  # Never publish a late result. A local provider replaces this process on failure.
+  loaded = None if loader.is_alive() else model
+  if loaded is None and not require_big and not params.get_bool("ChestnutRetry"):
+    # Preserve the native one-cycle retry when a crank cuts power during loading.
+    params.put_bool("ChestnutRetry", True)
+    params.put_bool("OnroadCycleRequested", True)
+  else:
+    params.put_bool("ChestnutActive", loaded is not None)
+  return loaded
+
 
 def chestnut_compiled() -> bool:
   path = modeld_pkl_path(chestnut=True)

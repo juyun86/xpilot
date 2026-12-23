@@ -274,7 +274,7 @@ HOST_CAPS = {
             "role_processes", "alert_source", "lane_change_policy", "lat_correction", "lat_controller", "long_owner", "long_planner",
             "accel_boost", "long_target", "plan_filter", "event_filter", "engagement", "safety_fallback", "radar_interface"),
   "msg": ("*",),  # plugin_msgd authenticates/limits publishers; every declared kind, no payload schema.
-  "host_api": ("parked", "reboot", "shutdown", "wifi_connect", "wifi_forget", "hotspot", "play_sound", "data_dir"),
+  "host_api": ("parked", "reboot", "shutdown", "wifi_connect", "wifi_forget", "hotspot", "play_sound", "data_dir", "run_local_model"),
   "rule_abi": RULE_ABI,
   "native": host_platform(),
 }

@@ -27,7 +27,7 @@ from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.widgets.list_view import button_item, text_item
 from openpilot.tesla.plugin_params import ParamsView
-from openpilot.tesla.ui import hud_preview, offroad, plugin_ui, tiles
+from openpilot.tesla.ui import hud_preview, model_selector, offroad, plugin_ui, tiles
 from openpilot.tesla.ui.offroad import BACK, CONTENT, TITLE_H
 from openpilot.tesla.ui.pages.base import ListPage
 from openpilot.tesla.ui.pages.device import DevicePage
@@ -168,7 +168,7 @@ class BigScreenHost:
     out = []
     for tid, size, fixed in self._layouts[mode][0]:
       e = self._entries[tid]
-      if tid == "models" and "sp_models" not in enabled:
+      if tid == "models" and not model_selector.visible(enabled):
         continue
       if e.failures < MAX_FAILURES and (e.plugin is None or e.plugin in enabled):
         out.append((tid, size, e.spec.sizes, fixed))

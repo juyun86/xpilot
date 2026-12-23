@@ -14,13 +14,12 @@ os.environ['GMMU'] = '0'
 os.environ.setdefault('AM_POWER_LIMIT', '100')
 from tinygrad.device import Buffer, Device
 import numpy as np
-import threading
 import time
 from setproctitle import setproctitle
 
 import openpilot.cereal.messaging as messaging
 from openpilot.common.hardware import COMMA_HARDWARE
-from openpilot.selfdrive.modeld.helpers import chestnut_present, wait_for_chestnut
+from openpilot.selfdrive.modeld.helpers import chestnut_present, load_chestnut
 from openpilot.cereal import log
 from opendbc.car.structs import car
 from openpilot.cereal.services import SERVICE_LIST
@@ -88,6 +87,8 @@ class FrameMeta:
 
 
 class ModelState(ModelStateBase):
+  local_profile = None
+
   inputs: dict[str, np.ndarray]
   prev_desire: np.ndarray
 
@@ -273,16 +274,13 @@ class ModelState(ModelStateBase):
     return log.ModelDataV2.Action(desiredCurvature=float(desired_curvature), desiredAcceleration=float(desired_accel), shouldStop=bool(stop))
 
 
-def main(demo=False):
+def main(demo=False, *, require_big=False):
   cloudlog.warning("modeld init")
 
   cloudlog.bind(daemon=PROCESS_NAME)
   setproctitle(PROCESS_NAME)
 
   CHESTNUT = _find_driving_pkl(get_active_bundle(chestnut=True)) is not None and (chestnut_present() or cable_connected())
-  if CHESTNUT:
-    from tinygrad.runtime.ops_amd import AMDDevice
-    AMDDevice.wait_timeout_ms = 3000
 
   params = Params()
   params.put_bool("ChestnutLoading", CHESTNUT)
@@ -320,29 +318,23 @@ def main(demo=False):
 
   model = None
   if CHESTNUT:
-    big_model = None
-    def load_big():
-      nonlocal big_model
-      try:
-        wait_for_chestnut()
-        m = ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=True)
-        m.warmup()
-        big_model = m
-      except Exception:
-        cloudlog.exception("chestnut load failed")
-    loader = threading.Thread(target=load_big, daemon=True)
-    loader.start()
-    loader.join(BIG_MODEL_TIMEOUT)
-    model = big_model
-    if model is None and not params.get_bool("ChestnutRetry"):
-      # a crank can cut the chestnut power during the load, retry once with an onroad cycle
-      cloudlog.error("big model load failed, cycling onroad to retry")
-      params.put_bool("ChestnutRetry", True)
-      params.put_bool("OnroadCycleRequested", True)
-    else:
-      params.put_bool("ChestnutActive", model is not None)
+    def make_big_model():
+      from tinygrad.runtime.ops_amd import AMDDevice
+      AMDDevice.wait_timeout_ms = 3000
+      return ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=True)
 
-  small_model = ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=False) if model is None or CHESTNUT else None
+    model = load_chestnut(make_big_model, params, BIG_MODEL_TIMEOUT, require_big=require_big)
+
+  # A local provider owns cold starts. Return before creating an SP small model or publishers.
+  if require_big and model is None:
+    return
+  try:
+    small_model = ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=False) if model is None or CHESTNUT else None
+  except Exception:
+    if not require_big:
+      raise
+    cloudlog.exception("SP standby unavailable, continuing with big model")
+    small_model = None
   if model is None:
     model = small_model
   params.put_bool("ChestnutLoading", False)
@@ -497,6 +489,8 @@ def main(demo=False):
         raise
       cloudlog.exception("big model failed, fall back to small")
       params.put_bool("ChestnutActive", False)
+      if require_big and small_model is None:
+        return  # no in-process standby, return to the local provider
       assert small_model is not None
       model = small_model
       if chestnut_state is not None:

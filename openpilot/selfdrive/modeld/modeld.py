@@ -16,7 +16,6 @@ from tinygrad.helpers import round_up
 from tinygrad.uop.ops import UOp
 import math
 import pickle
-import threading
 import time
 import numpy as np
 import openpilot.cereal.messaging as messaging
@@ -40,7 +39,7 @@ from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, 
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_driving_model_data, fill_pose_msg, PublishState
 from openpilot.selfdrive.modeld.constants import ModelConstants, Plan
-from openpilot.selfdrive.modeld.helpers import MODELS_DIR, chestnut_present, chestnut_compiled, modeld_pkl_path, load_oob, wait_for_chestnut
+from openpilot.selfdrive.modeld.helpers import MODELS_DIR, chestnut_present, chestnut_compiled, modeld_pkl_path, load_oob, load_chestnut
 from openpilot.sunnypilot.livedelay.helpers import get_lat_delay
 from openpilot.sunnypilot.modeld_v2.modeld_base import ModelStateBase
 from openpilot.sunnypilot.modeld_v2.blendful import Blendful
@@ -153,11 +152,13 @@ def compile_copy(tensor: Tensor) -> Callable[[], Tensor]:
 
 
 class ModelState(ModelStateBase):
+  local_model = False
   prev_desire: np.ndarray  # for tracking the rising edge of the pulse
 
-  def __init__(self, cam_w: int, cam_h: int, chestnut: bool):
+  def __init__(self, cam_w: int, cam_h: int, chestnut: bool, *, local_profile=None):
     ModelStateBase.__init__(self)
-    jits = load_oob(modeld_pkl_path(chestnut), chestnut)
+    self.local_model = local_profile is not None
+    jits = local_profile.load(load_oob) if local_profile is not None else load_oob(modeld_pkl_path(chestnut), chestnut)
     self.model_device = jits['input_specs']['new_img'][2]
     self.input_shapes = {name: (shape, np.dtype(dtype)) for name, (shape, dtype, _) in jits['input_specs'].items()}
     self.state_pairs = {name: f'next_{name}' for name in self.input_shapes if f'next_{name}' in jits['metadata']['output_shapes']}
@@ -170,7 +171,8 @@ class ModelState(ModelStateBase):
     stride, y_height, uv_height, _ = get_nv12_info(cam_w, cam_h)
     self.frame_copy_size = stride * (y_height + uv_height)
     self.pack_inputs()
-    with open(MODELS_DIR / f'{"big_" if chestnut else ""}driving_warp_{cam_w}x{cam_h}_tinygrad.pkl', 'rb') as f:
+    warp_dir = MODELS_DIR if local_profile is None else local_profile.root
+    with open(warp_dir / f'{"big_" if chestnut else ""}driving_warp_{cam_w}x{cam_h}_tinygrad.pkl', 'rb') as f:
       self.run_warp = pickle.load(f)['run']
     self.run_warp.captured._linear = lower_and_compile(self.run_warp.captured._linear)
     self.run_model = jits['run']
@@ -231,7 +233,7 @@ class ModelState(ModelStateBase):
     if after_enqueue is not None:
       after_enqueue()
     model_output = (self.copy_outputs() if self.chestnut else self.outputs['outputs']).numpy()[0]
-    if self.chestnut and not np.all(np.isfinite(model_output)):
+    if (self.chestnut or self.local_model) and not np.all(np.isfinite(model_output)):
       raise RuntimeError("model output not finite")
     for name, next_name in self.state_pairs.items():
       self.input_queues[name], self.outputs[next_name] = self.outputs[next_name], self.input_queues[name]
@@ -256,18 +258,20 @@ def run_with_model_source(source, demo=False):
   main(demo=demo, local_stock=True, model_source=source)
 
 
-def main(demo=False, *, local_stock=False, model_source=None):
+def main(demo=False, *, local_stock=False, model_source=None, local_profile=None, require_big=False):
+  if local_profile is not None and (not local_stock or model_source is not None):
+    raise ValueError("a local profile requires exclusive local inference")
   if model_source is not None and not local_stock:
     raise ValueError('optional model source requires local stock fallback')
   cloudlog.warning("modeld init")
 
   CHESTNUT = not local_stock and chestnut_compiled() and (chestnut_present() or cable_connected())
-  if CHESTNUT:
-    from tinygrad.runtime.ops_amd import AMDDevice
-    AMDDevice.wait_timeout_ms = 3000
   params = Params()
   params.put_bool("ChestnutLoading", CHESTNUT)
-  params.remove("ChestnutActive")
+  if local_profile is not None:
+    params.put_bool("ChestnutActive", False, block=True)
+  else:
+    params.remove("ChestnutActive")
 
   gc.disable()
 
@@ -298,29 +302,24 @@ def main(demo=False, *, local_stock=False, model_source=None):
   cloudlog.warning("loading model")
   model = None
   if CHESTNUT:
-    big_model = None
-    def load_big():
-      nonlocal big_model
-      try:
-        wait_for_chestnut()
-        m = ModelState(vipc_client_main.width, vipc_client_main.height, True)
-        m.warmup()
-        big_model = m
-      except Exception:
-        cloudlog.exception("big model load failed")
-    loader = threading.Thread(target=load_big, daemon=True)
-    loader.start()
-    loader.join(BIG_MODEL_TIMEOUT)
-    model = big_model
-    if model is None and not params.get_bool("ChestnutRetry"):
-      # a crank can cut the chestnut power during the load, retry once with an onroad cycle
-      cloudlog.error("big model load failed, cycling onroad to retry")
-      params.put_bool("ChestnutRetry", True)
-      params.put_bool("OnroadCycleRequested", True)
-    else:
-      params.put_bool("ChestnutActive", model is not None)
+    def make_big_model():
+      from tinygrad.runtime.ops_amd import AMDDevice
+      AMDDevice.wait_timeout_ms = 3000
+      return ModelState(vipc_client_main.width, vipc_client_main.height, True)
 
-  small_model = ModelState(vipc_client_main.width, vipc_client_main.height, False) if model is None or CHESTNUT else None
+    model = load_chestnut(make_big_model, params, BIG_MODEL_TIMEOUT, require_big=require_big)
+
+  # A local provider owns cold starts. Return before creating an SP small model or publishers.
+  if require_big and model is None:
+    return
+  try:
+    small_model = (ModelState(vipc_client_main.width, vipc_client_main.height, False, local_profile=local_profile)
+                   if model is None or CHESTNUT else None)
+  except Exception:
+    if not require_big:
+      raise
+    cloudlog.exception("SP standby unavailable, continuing with big model")
+    small_model = None
   if model is None:
     model = small_model
   assert model is not None
@@ -462,6 +461,8 @@ def main(demo=False, *, local_stock=False, model_source=None):
       # fallback to small model
       cloudlog.exception("big model failed, fall back to small")
       params.put_bool("ChestnutActive", False)
+      if require_big and small_model is None:
+        return  # no in-process standby, return to the local provider
       assert small_model is not None
       model = small_model
       if chestnut_state is not None:
