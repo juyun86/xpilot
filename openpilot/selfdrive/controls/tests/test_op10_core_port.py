@@ -30,7 +30,7 @@ class Messages(dict):
 
 class TestCorePort(unittest.TestCase):
   def test_plan_delay(self):
-    sm = Messages(radarState=NS(leadOne=NS(present=False)))
+    sm = Messages(radarState=NS(leadOne=NS(present=False), leadTwo=NS(present=True)))
     sm.logMonoTime = {'modelV2': 850_000_000_000}
     msg = NS(logMonoTime=850_025_000_000, longitudinalPlan=NS())
     planner = NS(mpc=NS(solve_time=0., source=0), fcw=False, output_a_target=0., output_should_stop=False,
@@ -40,6 +40,8 @@ class TestCorePort(unittest.TestCase):
       lp.LongitudinalPlanner.publish(planner, sm, Mock())
     self.assertEqual(msg.longitudinalPlan.modelMonoTime, sm.logMonoTime['modelV2'])
     self.assertAlmostEqual(msg.longitudinalPlan.processingDelay, .025)
+    self.assertTrue(msg.longitudinalPlan.hasLead)
+    self.assertEqual(msg.longitudinalPlan.accelBoost, 0.)
 
   def test_low_speed_action(self):
     prev = NS(desiredCurvature=.01, desiredAcceleration=0.)

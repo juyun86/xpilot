@@ -8,6 +8,7 @@ See the LICENSE.md file in the root directory for more details.
 from openpilot.cereal import messaging, custom
 from opendbc.car import structs
 from openpilot.common.constants import CV
+from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX
 from openpilot.selfdrive.controls.lib.long_owner import sp_longitudinal
 from openpilot.sunnypilot.selfdrive.controls.lib.e2e_alerts_helper import E2EAlertsHelper
@@ -19,6 +20,20 @@ from openpilot.sunnypilot.models.helpers import get_active_bundle
 from openpilot.tesla import plugins
 
 LongitudinalPlanSource = custom.LongitudinalPlanSP.LongitudinalPlanSource
+
+
+RELEASE_DEBOUNCE_FRAMES = round(0.1 / DT_MDL)
+
+
+class StopHold:
+  def __init__(self):
+    self.should_stop = False
+    self.release_frames = 0
+
+  def update(self, should_stop: bool) -> bool:
+    self.release_frames = 0 if should_stop else self.release_frames + 1
+    self.should_stop = should_stop or (self.should_stop and self.release_frames < RELEASE_DEBOUNCE_FRAMES)
+    return self.should_stop
 
 
 class LongitudinalPlannerSP:
