@@ -18,7 +18,10 @@ class CurveSpeed:
   def reset(self):
     self.accel_offset = 0.0
 
-  def update(self, model, roll):
+  def update(self, model, roll, *, enabled=True):
+    if not enabled:
+      self.reset()
+      return 0.0
     target = 0.0
     for t, v, yaw_rate in zip(model.position.t, model.velocity.x, model.orientationRate.z, strict=False):
       lat_accel = v * yaw_rate - ACCELERATION_DUE_TO_GRAVITY * roll

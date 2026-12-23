@@ -24,6 +24,7 @@ def get_accel_boost(personality=log.LongitudinalPersonality.standard):
 class AccelBoost:
   def __init__(self, dt=DT_MDL):
     self.curve_speed = CurveSpeed(dt)
+    self.curve_enabled = True
     self.total_boost = 0.0
     self.plan_ahead_filter = FirstOrderFilter(0.0, 0.3, dt, initialized=False)  # smooths 1-3 frame blips in the plan
     self.bias_filter = FirstOrderFilter(0.0, 1.0, dt)  # the bias drops at once when the plan slows and comes back over ~1 s
@@ -46,8 +47,7 @@ class AccelBoost:
       self.reset()
       return output_a_target_e2e
 
-    # Use the 1.0 curve prediction only to suppress boost. SP owns curve deceleration.
-    curve_offset = self.curve_speed.update(model, sm['vehicleParameters'].roll)
+    curve_offset = self.curve_speed.update(model, sm['vehicleParameters'].roll, enabled=self.curve_enabled)
     bias, gain = get_accel_boost(sm['selfdriveState'].personality)
     # m/s the plan's average speed over the next 10 s (distance / time) runs ahead of the current speed
     plan_ahead = pos.x[-1] / pos.t[-1] - max(sm['carState'].vEgo, 1.0)

@@ -653,6 +653,43 @@ def lateral_controller(CP, CP_SP, CI, params, sp_controller):
   return _GuardedLatControl(found[0], sp_controller) if found else sp_controller
 
 
+_LONG_SERVICES = ["modelV2", "radarState", "carState", "carControl", "carControlSP", "controlsState", "selfdriveState"]
+
+
+def _valid_candidates(planner, sm, cruise, reset):
+  if reset or planner.fcw or planner.mpc.crash_cnt or planner.mpc.solution_status or not sm.all_checks(_LONG_SERVICES):
+    return False
+  now = time.monotonic_ns()
+  if any(not 0 <= now - sm.logMonoTime[k] <= 150_000_000 for k in _LONG_SERVICES):
+    return False
+  cs, cc = sm["carState"], sm["carControl"]
+  scc = getattr(planner, "scc", None)
+  scc_active = bool(scc and (scc.vision.is_active or scc.map.is_active))
+  # radard and plannerd poll the same model. The latest completed solve may be one cycle behind.
+  rs_md = sm["radarState"].mdMonoTime
+  return (rs_md > 0 and 0 <= sm.logMonoTime["modelV2"] - rs_md <= 150_000_000
+          and str(sm["carControlSP"].longOwner) == "sp"
+          and sm["selfdriveState"].enabled and cc.enabled and cc.longActive and not cc.cruiseControl.override
+          and not sm["controlsState"].forceDecel and not cs.gasPressed and not cs.brakePressed and not cs.standstill
+          and not sm["modelV2"].action.shouldStop and not scc_active
+          and cruise >= cs.vCruise / 3.6 - 1e-4 and all(math.isfinite(x) for x in (cs.vEgo, cs.vCruise, cruise)))
+
+
+def set_long_inputs(planner, sm, model, mpc, cruise, reset) -> None:
+  """Expose current-cycle SP longitudinal candidates to long_planner plugins that opt in."""
+  planner.long_inputs = None
+  if not any(getattr(p, "uses_candidates", False) for p in getattr(planner, "plugin_long_planner", ())):
+    return
+  if not _valid_candidates(planner, sm, cruise, reset):
+    return
+  if not all(math.isfinite(x) for x in (model, mpc, planner.a_cruise, *planner.mpc.x0)):
+    return
+  planner.long_inputs = types.SimpleNamespace(
+    model=float(model), mpc=float(mpc), cruise=float(planner.a_cruise),
+    v=float(planner.mpc.x0[1]), a=float(planner.mpc.x0[2]),
+  )
+
+
 # ---- plannerd: replaceable longitudinal planner ----
 def long_planners(CP, CP_SP, params) -> list:
   return _collect(params, "long_planner", "role:long.planner", "plannerd", CP, CP_SP, params) if CP.brand == "tesla" else []
@@ -666,7 +703,7 @@ def apply_long_planner(planners: list, planner, sm) -> None:
   from opendbc.car.interfaces import ACCEL_MAX, ACCEL_MIN
   sp = SimpleNamespace(speeds=list(planner.v_desired_trajectory), accels=list(planner.a_desired_trajectory),
                        jerks=list(planner.j_desired_trajectory), a_target=float(planner.output_a_target),
-                       should_stop=bool(planner.output_should_stop))
+                       should_stop=bool(planner.output_should_stop), candidates=getattr(planner, "long_inputs", None))
   ok, plan = _call(planners, planners[0], "update", "plannerd.long_planner", sm, sp)
   if not ok or plan is None:
     return
