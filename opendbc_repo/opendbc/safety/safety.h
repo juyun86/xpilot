@@ -206,8 +206,10 @@ bool safety_rx_hook(const CANPacket_t *msg) {
     if (tesla_stock_in_control()) {
       tesla_coexist_yield();
     }
-    tesla_op_owned = tesla_is_op_owned();
-    tesla_op_long_standby = tesla_is_op_long_standby() && !gas_pressed && !brake_pressed;
+    tesla_expire_ownership(microsecond_timer_get());
+    tesla_op_lat_owned = tesla_is_op_lat_owned();
+    tesla_op_long_owned = tesla_is_op_long_owned();
+    tesla_op_long_standby = tesla_is_op_long_standby();
   }
 
   // the relay malfunction hook runs on all incoming rx messages.
@@ -328,6 +330,12 @@ int safety_rx_fwd_hook(const CANPacket_t *msg, bool *valid, bool tx_available) {
   return bus_fwd;
 }
 
+void safety_fwd_modify_hook(CANPacket_t *msg, int bus_fwd_num) {
+  if ((current_safety_mode == SAFETY_TESLA) && (bus_fwd_num == 2)) {
+    tesla_fwd_modify_hook(msg);
+  }
+}
+
 // Given a CRC-8 poly, generate a static lookup table to use with a fast CRC-8
 // algorithm. Called at init time for safety modes using CRC-8.
 static inline void gen_crc_lookup_table_8(uint8_t poly, uint8_t crc_lut[]) {
@@ -364,6 +372,9 @@ void safety_tick(void) {
   bool rx_checks_invalid = false;
   uint32_t ts = microsecond_timer_get();
   xpilot_rules_tick(ts);
+  if ((current_safety_mode == SAFETY_TESLA) && tesla_eap_coexist) {
+    tesla_expire_ownership(ts);
+  }
   for (int i=0; i < current_safety_config.rx_checks_len; i++) {
     uint32_t elapsed_time = safety_get_ts_elapsed(ts, current_safety_config.rx_checks[i].status.last_timestamp);
     // lag threshold is max of: 1s and MAX_MISSED_MSGS * expected timestep.

@@ -119,8 +119,8 @@ class CarController(CarControllerBase, CoopSteeringCarController):
       want_long_standby = (not CS.op_engaged and not stock_maneuver and not CC.cruiseControl.cancel and not CS.eap_exit_cancel_tacc
                            and self.CP.openpilotLongitudinalControl and (not g8 or owner_sp) and CS.stock_acc_off
                            and CS.out.gearShifter == CarState.GearShifter.drive and CS.out.canValid and not CS.out.canTimeout
-                           and not CS.out.brakePressed and not CS.out.gasPressed and not CS.out.stockAeb
-                           and not CS.stock_maneuver.cruise)
+                           and not CS.out.brakePressed and not CS.out.stockAeb
+                           and (not CS.stock_maneuver.cruise or CS.debounce_start is not None))
       send_long_allowed = (send_long_allowed or want_long_standby) and not CS.out.stockAeb and not cancel
       first_long = send_long_allowed and not self.long_sending
       self.long_sending = send_long_allowed

@@ -635,6 +635,8 @@ class TestTeslaCoexist(unittest.TestCase):
     self.assertFalse(self.tx("APS_eacMonitor"))
     self.assertTrue(self.tx("DAS_steeringControl", DAS_steeringControlType=1, DAS_steeringAngleRequest=0))
     self.assertTrue(self.tx("APS_eacMonitor"))
+    self.routes(True, False)
+    self.assertTrue(self.tx())
     self.routes(True, True)
 
   def test_status_and_first_steer_yield(self):
@@ -693,7 +695,7 @@ class TestTeslaCoexist(unittest.TestCase):
         self.s.set_timer((start + 150001) & 0xffffffff)
         self.routes(False, False)
         self.assertEqual(self.rx("DAS_control", DAS_accState=0), 0)
-    for veto in ("aeb", "stock", "parking", "acc", "brake", "gas"):
+    for veto in ("aeb", "stock", "parking", "acc", "brake"):
       self.reset()
       self.rx("DAS_control", DAS_accState=0)
       self.assertTrue(self.tx())
@@ -703,12 +705,128 @@ class TestTeslaCoexist(unittest.TestCase):
         self.rx("DI_state", 0, DI_autoparkState=5)
       elif veto == "brake":
         self.rx("ESP_status", 0, ESP_driverBrakeApply=2)
-      elif veto == "gas":
-        self.rx("DI_systemStatus", 0, DI_accelPedalPos=10)
       else:
         self.assertEqual(self.rx("DAS_control", DAS_accState=4 if veto == "acc" else 0, DAS_aebEvent=int(veto == "aeb")), 0)
       self.routes(False, False)
       self.assertFalse(self.tx(), veto)
+
+  def test_gas_neutral_standby_and_long_only_ownership(self):
+    self.rx("DAS_control", DAS_accState=0)
+    self.rx("DI_systemStatus", 0, DI_accelPedalPos=10)
+    for cruise in (0, 2):
+      self.rx("DI_state", 0, DI_cruiseState=cruise)
+      self.assertEqual(self.s.get_controls_allowed(), cruise == 2)
+      self.assertTrue(self.tx())
+      self.assertFalse(self.tx(DAS_accelMax=.04))
+      self.assertFalse(self.tx("APS_eacMonitor"))
+      self.assertFalse(self.tx("DAS_steeringControl", DAS_steeringControlType=0))
+      self.routes(False, True)
+      self.assertEqual(self.rx("DAS_control", DAS_accState=0), -1)
+    self.rx("DI_systemStatus", 0, DI_accelPedalPos=0)
+    self.assertTrue(self.tx(DAS_accelMax=.04))
+    self.routes(False, True)
+    # Neutral 0x2B9 while OP already owns long must refresh long_owned so OEM acc 0->4 never leaks a frame.
+    self.s.set_timer(100_000)
+    self.rx("DAS_control", DAS_accState=0)
+    self.assertTrue(self.tx())
+    self.s.set_timer(200_000)
+    self.assertEqual(self.rx("DAS_control", DAS_accState=4), -1)
+    self.routes(False, True)
+    self.assertTrue(self.tx(DAS_accState=13))
+    self.routes(False, False)
+
+  def epas_copy(self, addr, data, bus=0, destination=2, extended=False):
+    raw = libsafety_py.make_CANPacket(addr, bus, data)
+    raw.extended = extended
+    original = bytes(libsafety_py.ffi.buffer(raw))
+    valid = libsafety_py.ffi.new("bool *")
+    self.assertEqual(self.s.safety_rx_fwd_hook(raw, valid, True), 2 if bus == 0 else 0)
+    forwarded = libsafety_py.ffi.new("CANPacket_t *", raw[0])
+    self.s.safety_fwd_modify_hook(forwarded, destination)
+    self.assertEqual(bytes(libsafety_py.ffi.buffer(raw)), original)
+    return bytes(forwarded.data[0:len(data)])
+
+  def epas_370(self, **values):
+    pkt = self.p.make_can_msg_safety("EPAS3S_sysStatus", 0, {"EPAS3S_eacStatus": 2, **values})
+    return bytes(pkt.data[0:8])
+
+  def test_epas_forward_copy_only_and_faults(self):
+    self.engage()
+    active = self.epas_370(EPAS3S_sysStatusCounter=9)
+    expected = active[:6] + bytes([active[6] - 0x20, (active[7] - 0x20) % 256])
+    self.assertEqual(self.epas_copy(0x370, active), expected)
+    active_031 = bytes.fromhex("51768224de1aa221")
+    self.assertEqual(self.epas_copy(0x031, active_031), bytes.fromhex("69568224de1aa210"))
+
+    for values in ({"EPAS3S_eacStatus": 0}, {"EPAS3S_eacStatus": 1}, {"EPAS3S_eacStatus": 3},
+                   {"EPAS3S_eacErrorCode": 4}, {"EPAS3S_steeringFault": 1}):
+      data = self.epas_370(**values)
+      self.assertEqual(self.epas_copy(0x370, data), data)
+    bad_370 = active[:-1] + bytes([active[-1] ^ 1])
+    self.assertEqual(self.epas_copy(0x370, bad_370), bad_370)
+    for raw in ("50568224de1aa210", "50768224de1aa221", "a4568224de1aa200", "4c568224de1aa208",
+                "69568224de1aa210", "76768224de1aa222", "06768224de1aa210", "e8668224de1aa221"):
+      data = bytes.fromhex(raw)
+      self.assertEqual(self.epas_copy(0x031, data), data)
+    self.assertEqual(self.epas_copy(0x031, active_031, bus=2), active_031)
+    self.assertEqual(self.epas_copy(0x031, active_031, destination=0), active_031)
+    self.assertEqual(self.epas_copy(0x031, active_031, extended=True), active_031)
+    self.assertEqual(self.epas_copy(0x031, active_031[:7]), active_031[:7])
+
+  def test_epas_release_tail_expires_and_never_masks_stock(self):
+    active = bytes.fromhex("51768224de1aa221")
+    masked = bytes.fromhex("69568224de1aa210")
+    for start in (1000, 0xffff0000):
+      self.reset()
+      self.s.set_timer(start)
+      self.engage()
+      self.s.set_timer((start + 20_000) & 0xffffffff)
+      self.assertTrue(self.tx("DAS_steeringControl", DAS_steeringControlType=0, DAS_steeringAngleRequest=0))
+      self.rx("DI_state", 0, DI_cruiseState=0)
+      self.routes(False, False)
+      self.assertEqual(self.epas_copy(0x031, active), masked)
+      self.s.set_timer((start + 150_000) & 0xffffffff)
+      self.assertEqual(self.epas_copy(0x031, active), masked)
+      self.s.set_timer((start + 150_001) & 0xffffffff)
+      self.assertEqual(self.epas_copy(0x031, active), active)
+      self.s.set_timer(start)
+      self.assertEqual(self.epas_copy(0x031, active), active)
+    for stock, value in (("DAS_status", {"DAS_autopilotState": 4}),
+                         ("DAS_steeringControl", {"DAS_steeringControlType": 2}),
+                         ("DI_state", {"DI_autoparkState": 5}),
+                         ("DI_state", {"DI_autoparkState": 9})):
+      self.reset()
+      self.engage()
+      self.rx(stock, 0 if stock == "DI_state" else 2, **value)
+      self.assertEqual(self.epas_copy(0x031, active), active)
+    for flags in (0, TeslaSafetyFlagsSP.STOCK_AP | TeslaSafetyFlagsSP.EAP_COEXIST):
+      self.reset(flags)
+      self.rx("DI_state", 0, DI_cruiseState=2)
+      self.tx("DAS_steeringControl", DAS_steeringControlType=1, DAS_steeringAngleRequest=0)
+      self.assertEqual(self.epas_copy(0x031, active), active)
+
+  def test_expired_leases_cannot_return_after_a_full_wrap(self):
+    active = bytes.fromhex("51768224de1aa221")
+    start = 0xffff0000
+    for tick in (False, True):
+      for standby in (False, True):
+        self.reset()
+        self.s.set_timer(start)
+        if standby:
+          self.rx("DAS_control", DAS_accState=0)
+          self.assertTrue(self.tx())
+          self.routes(False, True)
+        else:
+          self.engage()
+        self.s.set_timer((start + 150_001) & 0xffffffff)
+        if tick:
+          self.s.safety_tick()
+        else:
+          self.rx("DI_systemStatus", 0, DI_accelPedalPos=5)
+        self.s.set_timer(start)
+        self.s.set_controls_allowed(not standby)
+        self.routes(False, False)
+        self.assertEqual(self.epas_copy(0x031, active), active)
 
   def test_stock_precedence_and_aeb(self):
     self.engage()
@@ -730,6 +848,9 @@ class TestTeslaCoexist(unittest.TestCase):
     d = OwnerDrive()
     self.routes(False, False)
     d.takeover()
+    self.routes(False, True)
+    d.peer("EPAS3S_sysStatus", {"EPAS3S_internalSAS": 0})
+    self.assertTrue(self.tx("DAS_steeringControl", DAS_steeringControlType=1, DAS_steeringAngleRequest=0))
     self.routes(True, True)
     self.assertEqual(d.reply(STOCK)[2], STOCK)
     d.set_time(40_000)

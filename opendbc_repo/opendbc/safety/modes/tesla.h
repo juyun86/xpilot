@@ -33,10 +33,14 @@ static bool tesla_autopark_prev = false;
 static bool tesla_eap_coexist = false;
 static bool tesla_stock_ap_active = false;
 static bool tesla_stock_acc_off = false;
-static bool tesla_op_owned = false;
+static bool tesla_op_lat_owned = false;
+static bool tesla_op_long_owned = false;
 static bool tesla_op_long_standby = false;
-static uint32_t tesla_op_ts = 0U;
+static bool tesla_op_steer_active = false;
+static uint32_t tesla_op_lat_ts = 0U;
+static uint32_t tesla_op_long_ts = 0U;
 static uint32_t tesla_standby_ts = 0U;
+static uint32_t tesla_op_steer_active_ts = 0U;
 #define TESLA_OWNERSHIP_US 150000U
 
 // Standby steering is ambiguous until a fresh ordinary-AP status resolves it.
@@ -68,14 +72,29 @@ static bool tesla_stock_in_control(void) {
   return tesla_stock_ap || tesla_autopark || tesla_maneuver_blocked() || tesla_stock_ap_active || tesla_stock_lkas;
 }
 
-static bool tesla_is_op_owned(void) {
-  return tesla_op_owned && (controls_allowed || controls_allowed_lateral) && !tesla_stock_in_control() &&
-         (safety_get_ts_elapsed(microsecond_timer_get(), tesla_op_ts) <= TESLA_OWNERSHIP_US);
+// Clear expired state during RX and periodic ticks so it stays expired across timer wraps.
+static void tesla_expire_ownership(uint32_t now) {
+  tesla_op_lat_owned = tesla_op_lat_owned && (safety_get_ts_elapsed(now, tesla_op_lat_ts) <= TESLA_OWNERSHIP_US);
+  tesla_op_long_owned = tesla_op_long_owned && (safety_get_ts_elapsed(now, tesla_op_long_ts) <= TESLA_OWNERSHIP_US);
+  tesla_op_long_standby = tesla_op_long_standby && (safety_get_ts_elapsed(now, tesla_standby_ts) <= TESLA_OWNERSHIP_US);
+  tesla_op_steer_active = tesla_op_steer_active && (safety_get_ts_elapsed(now, tesla_op_steer_active_ts) <= TESLA_OWNERSHIP_US);
+}
+
+static bool tesla_is_op_lat_owned(void) {
+  return tesla_op_lat_owned && (controls_allowed || controls_allowed_lateral) && !tesla_stock_in_control() &&
+         (safety_get_ts_elapsed(microsecond_timer_get(), tesla_op_lat_ts) <= TESLA_OWNERSHIP_US);
+}
+
+static bool tesla_should_mask_epas_eac(void) {
+  return tesla_is_op_lat_owned() ||
+         (tesla_op_steer_active && (safety_get_ts_elapsed(microsecond_timer_get(), tesla_op_steer_active_ts) <= TESLA_OWNERSHIP_US));
 }
 
 static void tesla_coexist_yield(void) {
-  tesla_op_owned = false;
+  tesla_op_lat_owned = false;
+  tesla_op_long_owned = false;
   tesla_op_long_standby = false;
+  tesla_op_steer_active = false;
   controls_allowed = false;
   mads_exit_controls(MADS_DISENGAGE_REASON_STEERING_DISENGAGE);
   controls_allowed_lateral = false;
@@ -239,14 +258,21 @@ static TeslaLongFrame tesla_long_oem = {0};
 static TeslaLongFrame tesla_long_forwarded = {0};
 static TeslaLongFrame tesla_long_sp = {0};
 
+static bool tesla_is_op_long_owned(void) {
+  return tesla_op_long_owned && (controls_allowed || controls_allowed_lateral) && !tesla_stock_in_control() &&
+         (safety_get_ts_elapsed(microsecond_timer_get(), tesla_op_long_ts) <= TESLA_OWNERSHIP_US);
+}
+
 static bool tesla_is_op_long_standby(void) {
-  return tesla_op_long_standby && (tesla_long_owner == TESLA_LONG_SP) && !controls_allowed &&
-         tesla_stock_acc_off && !tesla_stock_aeb && !tesla_stock_in_control() &&
-         (safety_get_ts_elapsed(microsecond_timer_get(), tesla_standby_ts) <= TESLA_OWNERSHIP_US);
+  uint32_t now = microsecond_timer_get();
+  return tesla_op_long_standby && (tesla_long_owner == TESLA_LONG_SP) &&
+         tesla_stock_acc_off && !tesla_stock_aeb && !tesla_stock_in_control() && !brake_pressed &&
+         (safety_get_ts_elapsed(now, tesla_long_oem.ts) <= TESLA_OWNERSHIP_US) &&
+         (safety_get_ts_elapsed(now, tesla_standby_ts) <= TESLA_OWNERSHIP_US);
 }
 
 static bool tesla_long_passthrough(void) {
-  return tesla_eap_coexist ? (!tesla_is_op_owned() && !tesla_is_op_long_standby()) :
+  return tesla_eap_coexist ? (!tesla_is_op_long_owned() && !tesla_is_op_long_standby()) :
          (tesla_op_inactive() || tesla_autopark || tesla_maneuver_blocked() || tesla_stock_ap);
 }
 
@@ -381,6 +407,7 @@ static int tesla_long_route(const CANPacket_t *msg, bool valid, bool tx_availabl
         tesla_long_clear(TESLA_LONG_SP_STALE);
       } else if (tx_available) {
         tesla_long_owner = TESLA_LONG_STOCK;
+        tesla_op_long_owned = false;
         tesla_op_long_standby = false;
         tesla_long_clear(TESLA_LONG_OK);
         tesla_long_forwarded = frame;
@@ -468,6 +495,36 @@ static uint32_t tesla_compute_checksum(const CANPacket_t *msg) {
   return chksum;
 }
 
+static uint8_t tesla_crc8_j1850(const uint8_t *data, uint8_t len) {
+  uint8_t crc = 0xFFU;
+  for (uint8_t i = 0U; i < len; i++) {
+    crc ^= data[i];
+    for (uint8_t bit = 0U; bit < 8U; bit++) {
+      const uint8_t poly = ((crc & 0x80U) != 0U) ? 0x1DU : 0U;
+      crc = (uint8_t)((crc << 1U) ^ poly);
+    }
+  }
+  return (uint8_t)(crc ^ 0xFFU);
+}
+
+static void tesla_fwd_modify_hook(CANPacket_t *msg) {
+  if (tesla_eap_coexist && !tesla_stock_in_control() && (msg->bus == 0U) && (msg->extended == 0U) &&
+      (GET_LEN(msg) == 8U) && tesla_should_mask_epas_eac()) {
+    // OEM DAS/APS should see available EPAS during OP steering. Preserve faults and bad frames.
+    if ((msg->addr == 0x370U) && ((msg->data[6] >> 5) == 2U) && ((msg->data[2] >> 4) == 0U) &&
+        (((msg->data[0] >> 2) & 0x01U) == 0U) && (tesla_get_checksum(msg) == tesla_compute_checksum(msg))) {
+      msg->data[6] = (uint8_t)((msg->data[6] & 0x1FU) | 0x20U);
+      msg->data[7] = (uint8_t)tesla_compute_checksum(msg);
+    } else if ((msg->addr == 0x031U) && ((msg->data[1] & 0xF0U) == 0x70U) && (msg->data[7] == 0x21U) &&
+               (msg->data[0] == tesla_crc8_j1850(&msg->data[1], 7U))) {
+      msg->data[1] = (uint8_t)((msg->data[1] & 0x0FU) | 0x50U);
+      msg->data[7] = 0x10U;
+      msg->data[0] = tesla_crc8_j1850(&msg->data[1], 7U);
+    } else {
+    }
+  }
+}
+
 static bool tesla_get_quality_flag_valid(const CANPacket_t *msg) {
   bool valid = false;
   if (msg->addr == 0x155U) {
@@ -500,7 +557,7 @@ static void tesla_rx_hook(const CANPacket_t *msg) {
     // Store it 1/10 deg to match steering request
     const int angle_meas_new = (((msg->data[4] & 0x3FU) << 8) | msg->data[5]) - 8192U;
     update_sample(&angle_meas, angle_meas_new);
-    if (tesla_eap_coexist && !tesla_is_op_owned()) {
+    if (tesla_eap_coexist && !tesla_is_op_lat_owned()) {
       // No idle steering TX to seed the rate limiter while stock owns steering.
       desired_angle_last = SAFETY_CLAMP(angle_meas_new, -3600, 3600);
     }
@@ -681,10 +738,11 @@ static bool tesla_tx_hook(const CANPacket_t *msg) {
   bool cancel = false;
   bool claim = false;
   bool standby = false;
+  bool steer_control_enabled = false;
   if (tesla_eap_coexist && (tesla_stock_in_control() || relay_malfunction || (msg->extended != 0U))) {
     violation = true;
   }
-  if (tesla_eap_coexist && (msg->addr == 0x27dU) && !tesla_is_op_owned()) {
+  if (tesla_eap_coexist && (msg->addr == 0x27dU) && !tesla_is_op_lat_owned()) {
     violation = true;
   }
 
@@ -706,8 +764,8 @@ static bool tesla_tx_hook(const CANPacket_t *msg) {
     int steer_control_type = msg->data[2] >> 5;
     const int angle_ctrl_type = tesla_get_steer_ctrl_type(1);
     const int lkas_ctrl_type = tesla_get_steer_ctrl_type(2);
-    bool steer_control_enabled = (steer_control_type == angle_ctrl_type) ||  // ANGLE_CONTROL
-                                 (steer_control_type == lkas_ctrl_type);     // LANE_KEEP_ASSIST
+    steer_control_enabled = (steer_control_type == angle_ctrl_type) ||  // ANGLE_CONTROL
+                            (steer_control_type == lkas_ctrl_type);     // LANE_KEEP_ASSIST
 
     if (steer_angle_cmd_checks_vm(desired_angle, steer_control_enabled, TESLA_STEERING_LIMITS, TESLA_STEERING_PARAMS)) {
       violation = true;
@@ -722,7 +780,7 @@ static bool tesla_tx_hook(const CANPacket_t *msg) {
 
     if (tesla_eap_coexist) {
       // NONE may maintain continuity only after a validated OP command.
-      claim = (controls_allowed || controls_allowed_lateral) && (steer_control_enabled || tesla_is_op_owned());
+      claim = (controls_allowed || controls_allowed_lateral) && (steer_control_enabled || tesla_is_op_lat_owned());
       violation |= !claim || (tesla_get_checksum(msg) != tesla_compute_checksum(msg));
     }
     if (tesla_stock_lkas) {
@@ -753,12 +811,15 @@ static bool tesla_tx_hook(const CANPacket_t *msg) {
     if (tesla_eap_coexist && !cancel) {
       bool neutral = (raw_accel_max == TESLA_LONG_LIMITS.inactive_accel) &&
                      (raw_accel_min == TESLA_LONG_LIMITS.inactive_accel) && (acc_state == 4);
-      standby = neutral && !controls_allowed && tesla_stock_acc_off && (tesla_long_owner == TESLA_LONG_SP) &&
+      // The raw DI edge can enable Panda before the host's 400 ms debounce ends.
+      // Once OP owns either axis, keep refreshing active longitudinal ownership instead of standby.
+      standby = neutral && !tesla_is_op_lat_owned() && !tesla_is_op_long_owned() &&
+                tesla_stock_acc_off && (tesla_long_owner == TESLA_LONG_SP) &&
                 (safety_get_ts_elapsed(microsecond_timer_get(), tesla_long_oem.ts) <= TESLA_OWNERSHIP_US) &&
-                !tesla_stock_in_control() && !tesla_stock_aeb && !brake_pressed && !gas_pressed;
-      claim = controls_allowed && (acc_state == 4);
-      bool mads_ready = neutral && controls_allowed_lateral && tesla_is_op_owned() && (tesla_long_owner == TESLA_LONG_SP);
-      violation |= !claim && !standby && !mads_ready;
+                !tesla_stock_in_control() && !tesla_stock_aeb && !brake_pressed;
+      bool mads_ready = neutral && controls_allowed_lateral && tesla_is_op_lat_owned() && (tesla_long_owner == TESLA_LONG_SP);
+      claim = (controls_allowed && (acc_state == 4)) || mads_ready;
+      violation |= !claim && !standby;
     }
     if (tesla_longitudinal) {
       // Prevent both acceleration from being negative, as this could cause the car to reverse after coming to standstill
@@ -807,16 +868,23 @@ static bool tesla_tx_hook(const CANPacket_t *msg) {
   }
   // Only a command admitted by all limits and the G8 handshake may take ownership.
   if (tesla_eap_coexist && tx && !violation) {
-    if (claim) {
-      tesla_op_owned = true;
-      tesla_op_ts = microsecond_timer_get();
-      tesla_op_long_standby = false;
+    if ((msg->addr == 0x488U) && claim) {
+      tesla_op_lat_owned = true;
+      tesla_op_lat_ts = microsecond_timer_get();
+      if (steer_control_enabled) {
+        tesla_op_steer_active = true;
+        tesla_op_steer_active_ts = tesla_op_lat_ts;
+      }
     } else if (standby) {
       tesla_op_long_standby = true;
       tesla_standby_ts = microsecond_timer_get();
+    } else if (claim) {
+      tesla_op_long_owned = true;
+      tesla_op_long_ts = microsecond_timer_get();
+      tesla_op_long_standby = false;
     } else if (cancel) {
       tesla_op_long_standby = false;
-      tesla_op_owned = false;
+      tesla_op_long_owned = false;
     } else {
     }
   }
@@ -826,7 +894,7 @@ static bool tesla_tx_hook(const CANPacket_t *msg) {
 static bool tesla_fwd_hook(int bus_num, int addr) {
   bool block_msg = false;
 
-  bool passthrough = tesla_eap_coexist ? !tesla_is_op_owned() : tesla_long_passthrough();
+  bool passthrough = tesla_eap_coexist ? !tesla_is_op_lat_owned() : tesla_long_passthrough();
   if ((bus_num == 2) && !passthrough) {
     if (!tesla_autopark) {
       // APS_eacMonitor
@@ -890,8 +958,10 @@ static safety_config tesla_init(uint16_t param) {
   tesla_eap_coexist = GET_FLAG(current_safety_param_sp, TESLA_PARAM_SP_EAP_COEXIST) && !tesla_stock_ap;
   tesla_stock_ap_active = false;
   tesla_stock_acc_off = false;
-  tesla_op_owned = false;
+  tesla_op_lat_owned = false;
+  tesla_op_long_owned = false;
   tesla_op_long_standby = false;
+  tesla_op_steer_active = false;
   tesla_stock_aeb = false;
   tesla_stock_lkas = false;
   tesla_stock_lkas_prev = false;

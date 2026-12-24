@@ -104,7 +104,7 @@ class CarState(CarStateBase, CarStateExt):
     # gate independent of plugin filtering of invalidLkasSetting.
     ret.steeringDisengage |= stock or self.eap_handoff_disengaging
     ret.invalidLkasSetting = ret.stockLkas or self.eap_handoff_disengaging
-    if not self.op_cruise_latched and cruise_enabled and ((ret.brakePressed and not ret.standstill) or ret.gasPressed):
+    if not self.op_cruise_latched and cruise_enabled and ret.brakePressed and not ret.standstill:
       self.await_cruise_off = True
     if not cruise_enabled or stock or self.eap_handoff_disengaging or self.await_cruise_off:
       self.op_cruise_latched = False

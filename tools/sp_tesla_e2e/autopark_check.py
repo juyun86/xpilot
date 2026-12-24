@@ -19,6 +19,8 @@ AP12: neutral readiness actuates stale accel, survives brake/gear/CAN/AEB/parkin
 AP13-20: coexist must not miss parking phases, lose a driver edge, occupy
 stock controls, cancel an OEM manoeuvre, double count mux samples, or reuse
 stale steering/long counters. Include MADS and both legacy and G8 cadence.
+AP21: holding the accelerator or losing neutral 2B9 during the 400 ms
+debounce drops the DI cruise edge or incorrectly reserves OEM steering/EAC.
 
 These are deterministic production CarInterface/controller + real libsafety
 checks, not a successful parking manoeuvre or a vehicle deployment.
@@ -411,6 +413,7 @@ class TestCoexist(unittest.TestCase):
       if action == "brake":
         d.feed("ESP_B", {"ESP_vehicleSpeed": 0, "ESP_wheelSpeedsQF": 1, "ESP_vehicleStandstillSts": 0})
       d.di(2)
+      start = d.now
       self.assertFalse(d.last_state.cruiseState.enabled)
       self.assertTrue(d.last_state.cruiseState.available)
       d.advance(199)
@@ -419,16 +422,15 @@ class TestCoexist(unittest.TestCase):
         d.feed("ESP_status", {"ESP_driverBrakeApply": 1})
       elif action == "gas":
         d.feed("DI_systemStatus", {"DI_accelPedalPos": 5})
-        d.feed("DI_systemStatus", {"DI_accelPedalPos": 0})
       elif action == "cancel":
         d.control(cancel=True)
       elif action == "stock":
         d.status(5)
-      d.advance(199)
+      d.advance((start + 398_000_000 - d.now) // 1_000_000)
       d.di()
       self.assertFalse(d.last_state.cruiseState.enabled)
       d.di()
-      self.assertEqual(d.last_state.cruiseState.enabled, action == "normal")
+      self.assertEqual(d.last_state.cruiseState.enabled, action in ("normal", "gas"))
     d = Drive(coexist=True)
     d.long(DAS_accState=0)
     d.di(3)
@@ -578,13 +580,47 @@ class TestCoexist(unittest.TestCase):
       if veto == "stock_owner":
         d.cc_sp.longOwner = "stock"
       frames = d.control(cancel=veto == "cancel")
-      self.assertEqual([m[0] for m in frames], [0x2B9] if veto == "none" else [], veto)
+      self.assertEqual([m[0] for m in frames], [0x2B9] if veto in ("none", "gas") else [], veto)
       for addr, dat, bus in frames:
         self.assertEqual(d.last_applied.accel, 0.)
         self.assertTrue(d.s.safety_tx_hook(lib.make_CANPacket(addr, bus, dat)))
         self.assertEqual(d.s.safety_fwd_hook(2, 0x488), 0)
         self.assertEqual(d.s.safety_fwd_hook(2, 0x27D), 0)
-        self.assertEqual(d.long(DAS_accState=0)[0], -1)
+      self.assertEqual(d.long(DAS_accState=0)[0], -1 if veto in ("none", "gas") else 0)
+
+  def test_AP21_gas_held_and_neutral_through_available_debounce(self):
+    for legacy in (False, True):
+      d = Drive(coexist=True, legacy=legacy)
+      d.status(2)
+      d.feed("DI_systemStatus", {"DI_gear": 4, "DI_accelPedalPos": 10})
+      d.long(DAS_accState=0)
+      d.di(2)
+      start = d.ci.CS.debounce_start
+      self.assertIsNotNone(start)
+      count = 0
+      for cycle in range(40):
+        d.advance(7)
+        d.feed("DI_systemStatus", {"DI_gear": 4, "DI_accelPedalPos": 10})
+        if cycle % 4 == 0:
+          d.long(DAS_accState=0)
+        d.di()
+        self.assertTrue(d.last_state.gasPressed)
+        self.assertFalse(d.last_state.cruiseState.enabled)
+        d.ci.CS.out.canValid, d.ci.CS.out.canTimeout = True, False
+        for addr, dat, bus in d.control():
+          self.assertEqual(addr, 0x2B9)
+          self.assertEqual(dat[1] >> 4, 4)
+          self.assertTrue(d.s.safety_tx_hook(lib.make_CANPacket(addr, bus, dat)))
+          count += 1
+        self.assertEqual(d.s.safety_fwd_hook(2, 0x2B9), -1)
+        self.assertEqual(d.s.safety_fwd_hook(2, 0x488), 0)
+        self.assertEqual(d.s.safety_fwd_hook(2, 0x27D), 0)
+      self.assertGreaterEqual(count, 9)
+      d.advance((start + 400_000_000 - d.now) // 1_000_000 - 1)
+      d.di()
+      self.assertTrue(d.last_state.cruiseState.enabled)
+      self.assertTrue(d.last_state.gasPressed)
+      self.assertIsNone(d.ci.CS.debounce_start)
 
 
 if __name__ == '__main__':
