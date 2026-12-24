@@ -20,7 +20,8 @@ bool can_set_speed(uint8_t can_number) {
     CANx,
     bus_config[bus_number].can_speed,
     can_loopback,
-    (unsigned int)(can_silent) & (1U << can_number)
+    // Preserve the existing F4 bit mask. can_silent is a bool, not a per-bus field.
+    ((can_silent ? 1U : 0U) & (1U << can_number)) == 1U
   );
   return ret;
 }
