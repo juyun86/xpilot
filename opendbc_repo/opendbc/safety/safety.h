@@ -201,6 +201,15 @@ bool safety_rx_hook(const CANPacket_t *msg) {
 
   mads_state_update(vehicle_moving, acc_main_on, controls_allowed, brake_pressed || regen_braking, steering_disengage);
 
+  // MADS can change permissions on unrelated RX (including touch). Stock keeps priority.
+  if ((current_safety_mode == SAFETY_TESLA) && tesla_eap_coexist) {
+    if (tesla_stock_in_control()) {
+      tesla_coexist_yield();
+    }
+    tesla_op_owned = tesla_is_op_owned();
+    tesla_op_long_standby = tesla_is_op_long_standby() && !gas_pressed && !brake_pressed;
+  }
+
   // the relay malfunction hook runs on all incoming rx messages.
   // check all applicable tx msgs for liveness on sending bus.
   // used to detect a relay malfunction or control messages from disabled ECUs like the radar
@@ -303,7 +312,15 @@ int safety_rx_fwd_hook(const CANPacket_t *msg, bool *valid, bool tx_available) {
         tesla_long_clear(TESLA_LONG_RX_INVALID);
       }
     }
+    if (tesla_eap_coexist && !*valid) {
+      tesla_stock_acc_off = false;
+      tesla_op_long_standby = false;
+    }
     bus_fwd = well_formed ? tesla_long_route(msg, *valid, tx_available) : -1;
+  } else if ((current_safety_mode == SAFETY_TESLA) && tesla_eap_coexist && msg_matches(msg, 0x488U, 2U)) {
+    // Evaluate this frame first, otherwise the first OEM steering request is lost.
+    *valid = safety_rx_hook(msg);
+    bus_fwd = safety_fwd_hook(msg->bus, msg->addr);
   } else {
     bus_fwd = safety_fwd_hook(msg->bus, msg->addr);
     *valid = safety_rx_hook(msg);

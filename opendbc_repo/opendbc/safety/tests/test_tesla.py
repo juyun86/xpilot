@@ -80,7 +80,7 @@ class TestTeslaSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest, 
     self.define = CANDefine(self.DBC)
     self.acc_states = {d: v for v, d in self.define.dv["DAS_control"]["DAS_accState"].items()}
     self.autopark_states = {d: v for v, d in self.define.dv["DI_state"]["DI_autoparkState"].items()}
-    self.active_autopark_states = [self.autopark_states[s] for s in ('ACTIVE', 'COMPLETE', 'SELFPARK_STARTED')]
+    self.active_autopark_states = [self.autopark_states[s] for s in ('STARTED', 'ACTIVE', 'COMPLETE', 'PAUSED', 'RESUMED', 'SELFPARK_STARTED')]
 
     self.steer_control_types = {d: v for v, d in self.define.dv["DAS_steeringControl"]["DAS_steeringControlType"].items()}
 
@@ -596,6 +596,154 @@ class TestTeslaStockApSafety(unittest.TestCase):
           self.assertFalse(self.safety.safety_tx_hook(msg))  # SA2
         self._init(param, 0)
         self.assertEqual(-1, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl))  # SA3
+
+
+
+class TestTeslaCoexist(unittest.TestCase):
+  def setUp(self):
+    self.s = libsafety_py.libsafety
+    self.p = CANPackerSafety("tesla_model3_party")
+    self.reset()
+
+  def reset(self, flags=TeslaSafetyFlagsSP.EAP_COEXIST, param=1):
+    self.s.set_current_safety_param_sp(flags)
+    self.s.set_safety_hooks(CarParams.SafetyModel.tesla, param)
+    self.s.init_tests()
+    self.p = CANPackerSafety("tesla_model3_party")
+    self.rx("DI_state", 0, DI_cruiseState=0)
+
+  def rx(self, name, bus=2, **values):
+    pkt = self.p.make_can_msg_safety(name, bus, values)
+    valid = libsafety_py.ffi.new("bool *")
+    fwd = self.s.safety_rx_fwd_hook(pkt, valid, True)
+    self.assertTrue(valid[0], name)
+    return fwd
+
+  def tx(self, name="DAS_control", **values):
+    if name == "DAS_control":
+      values = {"DAS_accState": 4, "DAS_accelMin": 0, "DAS_accelMax": 0, **values}
+    return self.s.safety_tx_hook(self.p.make_can_msg_safety(name, 0, values))
+
+  def routes(self, lat, long):
+    for addr, blocked in ((0x488, lat), (0x27D, lat), (0x2B9, long)):
+      self.assertEqual(self.s.safety_fwd_hook(2, addr), -1 if blocked else 0, hex(addr))
+
+  def engage(self):
+    self.rx("DI_state", 0, DI_cruiseState=2)
+    self.assertTrue(self.s.get_controls_allowed())
+    self.routes(False, False)
+    self.assertFalse(self.tx("APS_eacMonitor"))
+    self.assertTrue(self.tx("DAS_steeringControl", DAS_steeringControlType=1, DAS_steeringAngleRequest=0))
+    self.assertTrue(self.tx("APS_eacMonitor"))
+    self.routes(True, True)
+
+  def test_status_and_first_steer_yield(self):
+    for name, field, states in (("DAS_status", "DAS_autopilotState", (3, 4, 5, 6, 8)),
+                                ("DAS_steeringControl", "DAS_steeringControlType", range(1, 8))):
+      for state in states:
+        self.reset()
+        self.engage()
+        self.s.set_controls_allowed_lateral(True)
+        self.assertEqual(self.rx(name, **{field: state}), 0)
+        self.routes(False, False)
+        self.assertFalse(self.s.get_controls_allowed())
+        self.assertFalse(self.s.get_controls_allowed_lateral())
+        self.assertFalse(self.tx())
+        self.assertFalse(self.tx(DAS_accState=13))
+        self.assertFalse(self.tx("APS_eacMonitor"))
+        self.assertEqual(self.rx("DAS_control", DAS_accState=4), 0)
+        self.rx(name, **{field: 0})
+        self.rx("DI_state", 0, DI_cruiseState=2)
+        self.assertFalse(self.s.get_controls_allowed(), "residual TACC must not re-enable OP")
+        self.assertTrue(self.tx(DAS_accState=13))
+        self.rx("DI_state", 0, DI_cruiseState=0)
+        self.engage()
+
+  def test_bad_status_never_grants_or_revokes(self):
+    self.engage()
+    self.rx("DAS_status", DAS_autopilotState=2, DAS_statusCounter=0)
+    for bad_checksum in (True, False):
+      msg = self.p.make_can_msg_safety("DAS_status", 2, {"DAS_autopilotState": 5, "DAS_statusCounter": 6})
+      if bad_checksum:
+        msg[0].data[7] ^= 1
+      self.assertFalse(self.s.safety_rx_hook(msg))
+      self.routes(True, True)
+    self.rx("DAS_status", DAS_autopilotState=3, DAS_statusCounter=7)
+    msg = self.p.make_can_msg_safety("DAS_status", 2, {"DAS_autopilotState": 2, "DAS_statusCounter": 10})
+    self.assertFalse(self.s.safety_rx_hook(msg))
+    self.routes(False, False)
+
+  def test_timeouts_standby_vetoes_and_limits(self):
+    for start in (1000, 0xffff0000):
+      for active in (False, True):
+        self.reset()
+        self.s.set_timer(start)
+        self.assertFalse(self.tx())
+        self.rx("DAS_control", DAS_accState=0)
+        for bad in (dict(DAS_accelMin=-.04), dict(DAS_accelMax=.04), dict(DAS_accState=3), dict(DAS_aebEvent=1)):
+          self.assertFalse(self.tx(**bad))
+        self.routes(False, False)
+        if active:
+          self.engage()
+          self.assertFalse(self.tx(DAS_accelMax=2.04))
+        self.assertTrue(self.tx())
+        self.s.set_timer((start + 150000) & 0xffffffff)
+        self.routes(active, True)
+        self.assertEqual(self.rx("DAS_control", DAS_accState=0), -1)
+        self.s.set_timer((start + 150001) & 0xffffffff)
+        self.routes(False, False)
+        self.assertEqual(self.rx("DAS_control", DAS_accState=0), 0)
+    for veto in ("aeb", "stock", "parking", "acc", "brake", "gas"):
+      self.reset()
+      self.rx("DAS_control", DAS_accState=0)
+      self.assertTrue(self.tx())
+      if veto == "stock":
+        self.s.test_long_fixture_stock()
+      elif veto == "parking":
+        self.rx("DI_state", 0, DI_autoparkState=5)
+      elif veto == "brake":
+        self.rx("ESP_status", 0, ESP_driverBrakeApply=2)
+      elif veto == "gas":
+        self.rx("DI_systemStatus", 0, DI_accelPedalPos=10)
+      else:
+        self.assertEqual(self.rx("DAS_control", DAS_accState=4 if veto == "acc" else 0, DAS_aebEvent=int(veto == "aeb")), 0)
+      self.routes(False, False)
+      self.assertFalse(self.tx(), veto)
+
+  def test_stock_precedence_and_aeb(self):
+    self.engage()
+    self.assertEqual(self.rx("DAS_control", DAS_aebEvent=1), 0)
+    self.routes(True, False)
+    self.assertFalse(self.tx(DAS_accState=13))
+    for param in (0, 1, 3):
+      self.reset(TeslaSafetyFlagsSP.STOCK_AP | TeslaSafetyFlagsSP.EAP_COEXIST, param)
+      self.s.set_controls_allowed(True)
+      self.routes(False, False)
+      self.assertFalse(self.tx())
+      self.assertFalse(self.tx(DAS_accState=13))
+      self.assertFalse(self.tx("APS_eacMonitor"))
+      self.assertFalse(self.tx("DAS_steeringControl", DAS_steeringControlType=1, DAS_steeringAngleRequest=0))
+
+  def test_g8_drain_in_both_directions(self):
+    from opendbc.safety.tests.test_tesla_long_owner_contract import OwnerDrive, long_msg, STOCK, SP, assert_handoffs
+    self.s.set_current_safety_param_sp(TeslaSafetyFlagsSP.EAP_COEXIST)
+    d = OwnerDrive()
+    self.routes(False, False)
+    d.takeover()
+    self.routes(True, True)
+    self.assertEqual(d.reply(STOCK)[2], STOCK)
+    d.set_time(40_000)
+    self.assertEqual(d.rx(long_msg(1))[0], -1)
+    d.set_time(80_000)
+    d.peers()
+    self.assertEqual(d.rx(long_msg(2))[0], 0)
+    self.assertEqual(d.owner, STOCK)
+    self.routes(True, False)
+    self.assertFalse(d.tx(3))
+    self.assertEqual(d.reply(SP)[2], SP)
+    d.set_time(90_000)
+    self.assertTrue(d.tx(3))
+    assert_handoffs(self, d.outputs)
 
 
 if __name__ == "__main__":
